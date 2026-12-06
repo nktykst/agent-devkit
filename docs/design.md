@@ -42,7 +42,7 @@ AI コーディングエージェント（Claude Code）と開発するための
 | 値を会話やログに出さない | CLAUDE.md で、秘密の値を表示しないと決める。`permissions.deny` は「うっかり読む」のを減らす程度の補助として使う（`Read(~/.secrets/**)`、`Bash(direnv allow *)` など）。これを守りの本体だとは考えない |
 | git に入れない | 秘密は `~/.secrets/<project>.env`（パーミッション 600）に置き、プロジェクトの `.envrc`（gitignore）から読む。リポジトリに置くのは `.env.example` だけ。pre-commit で混入を検査する |
 
-Identity Center のユーザーを分けられない場合（仕事の案件など）は、Claude Code の sandbox で `~/.aws` を拒否し、人が `aws configure export-credentials` で作った短命なロールの認証情報だけを環境変数で渡す。
+Identity Center のユーザーを分けられない場合（仕事の案件など）は、Claude Code の sandbox で `~/.aws` を拒否し、人が `aws configure export-credentials` で作った短命なロールの認証情報だけを環境変数で渡す。sandbox が効くのは Bash とその子プロセスだけなので、組み込みの Read ツールには `Read(~/.aws/**)` の deny も併せて設定する。認証情報は 1 時間ほどで切れるので、切れたら人が作り直して Claude を再起動する（`claude --resume` で続きから）。
 
 もっと強く守る必要が出てきたら、Claude Code の sandbox で `~/.secrets` と `~/.aws` の読み取りを OS レベルで拒否する。ただしその場合、Claude が実行する aws や API のスクリプトは動かなくなるので、それらは人が実行する。
 
@@ -69,7 +69,7 @@ Identity Center のユーザーを分けられない場合（仕事の案件な�
 ### 3.2 層
 1. **自動のゲート（Stop hook）**
    - Claude が作業を終えようとするたびに、`justfile` があれば `just verify` を実行する。`justfile` が無いリポジトリでは何もしない
-   - 省略してよいのは「最後に verify が通ったときと、HEAD のコミットも作業ツリーも同じ」場合だけ（通ったときの HEAD と `git status` の結果を記録しておく）。「作業ツリーに変更があるか」だけで判断すると、Claude がコミットしてから止まったときに素通りする
+   - 省略してよいのは「最後に verify が通ったときと、作業ツリーの**内容**がまったく同じ」場合だけ。内容のハッシュは、一時的な index に `git add -A` してから `git write-tree` で得る（追跡していないファイルも含み、HEAD やコミットの有無に左右されない）。「変更があるか」や `git status` の出力で判断すると、コミットしてから止まったときや、同じファイルをもう一度書き換えたときに素通りする
    - 失敗したら `{"decision": "block", "reason": <失敗の要約>}` を返して、完了させずに直させる
    - **`stop_hook_active` で処理を飛ばさない**。飛ばすと、2 回目以降の失敗が素通りする。毎回 verify を実行する
    - 無限ループは、セッションごとの連続失敗の回数で防ぐ。5 回続けて失敗したら完了を許し、「verify が失敗したまま止まった」と Discord に通知する（Claude Code 自体にも連続 continuation の上限がある）
@@ -110,7 +110,7 @@ agent-devkit/
 |---|---|---|
 | 1 | リモート開発環境（home-manager、mosh、tmux、通知） | Mac から mosh で入れる。Wi-Fi を切り替えても Mac をスリープさせても切れない / home-manager で入れたツールがそろう / 再起動の後、tmux の配置が戻る / Claude の入力待ちが Discord に届く |
 | 2 | 認証情報（`~/.secrets/`、AWS SSO、最小権限） | プロジェクトに `cd` すると、AWS（開発用の permission set）と API の認証が通る / Claude のセッションから `aws sso list-accounts` を実行しても開発用のアカウントしか出ず、本番のアカウントへの操作が失敗する / `~/.secrets/*.env` のパーミッションが 600 / わざとトークンを含めたコミットが pre-commit で止まる |
-| 3 | 検証のゲート（`just verify` と Stop hook） | わざとテストを壊すと Stop hook が block し、Claude が直して通る / **2 回目の失敗でも block される** / 壊したうえでコミットして止まろうとしても block される / 5 回続けて失敗すると止まって Discord に通知が届く / `justfile` の無いリポジトリでは何もしない |
+| 3 | 検証のゲート（`just verify` と Stop hook） | わざとテストを壊すと Stop hook が block し、Claude が直して通る / **2 回目の失敗でも block される** / 壊したうえでコミットして止まろうとしても block される / verify が通った後に、同じファイルをもう一度壊しても block される / 5 回続けて失敗すると止まって Discord に通知が届く / `justfile` の無いリポジトリでは何もしない |
 | 4 | 証拠とプレビュー、Web の雛形 | 雛形から作った Web アプリで、`just evidence` のページにデスクトップとモバイルのスクリーンショットがそろい、iPhone から HTTPS で開ける / `just preview` の URL が Discord に届き、iPhone で触れる / CI で `just verify-full` が通る |
 
 ホスト側の準備（ufw で mosh のポートを開ける、tailnet の外から届かないことの確認）は home-infra で行う。Phase 1 の前提になる。
