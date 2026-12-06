@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# 有効化: git config core.hooksPath .githooks
+exec "$(git rev-parse --show-toplevel)/scripts/check-public.sh" --staged

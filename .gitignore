@@ -1,0 +1,11 @@
+.env
+*.env
+!.env.example
+.envrc.local
+.evidence/
+result
+result-*
+
+# 個人の値・メモ (公開しない)
+/local/
+/CLAUDE.local.md
