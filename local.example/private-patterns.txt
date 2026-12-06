@@ -1,0 +1,6 @@
+# scripts/check-public.sh が git 管理下のファイルから探す文字列 (1 行 1 パターン、grep -E、大文字小文字は無視)。
+# local/private-patterns.txt にコピーして、自分のユーザー名・ホスト名・メールなどを書く。
+# '#' で始まる行は無視される。例:
+#   your-username
+#   your-hostname
+#   you@example\.com
