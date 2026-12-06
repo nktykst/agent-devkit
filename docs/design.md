@@ -37,20 +37,34 @@ AI コーディングエージェント（Claude Code）と開発するための
 
 | 守りたいこと | 方法 |
 |---|---|
-| 本番の環境を壊さない | **Claude が使う Identity Center のユーザーを分ける**。dev ホストでログインするのは、開発用で最小権限の permission set だけが割り当てられたユーザー（例: `<name>-agent`）にする。SSO のアクセストークンがあれば、そのユーザーに割り当てられたすべてのアカウントとロールの認証情報を取れるので、プロファイルを分けるだけでは制限にならない。本番の権限を持つユーザーは、dev ホストではログインせず、Mac のブラウザやコンソールで人が使う |
-| 長く使える鍵を漏らさない | AWS は IAM Identity Center（SSO）の短命な認証情報だけを使う。長期のアクセスキーは作らない |
+| AWS で取り返しのつかない操作をしない | **Claude は、人が `aws login` したユーザーと同じ権限で動く**（2026-12-06 決定。普段の使い方を変えない）。そのうえで、壊す操作と権限を変える操作だけを、Claude Code の permission ルールの `ask` で毎回人に確認させる（§2.3） |
+| 長く使える鍵を漏らさない | AWS は `aws login` の短命な認証情報（15 分ごとに更新、セッションは最大 12 時間）だけを使う。長期のアクセスキーは作らず、`~/.aws/credentials` に置かない |
 | 値を会話やログに出さない | CLAUDE.md で、秘密の値を表示しないと決める。`permissions.deny` は「うっかり読む」のを減らす程度の補助として使う（`Read(~/.secrets/**)`、`Bash(direnv allow *)` など）。これを守りの本体だとは考えない |
 | git に入れない | 秘密は `~/.secrets/<project>.env`（パーミッション 600）に置き、プロジェクトの `.envrc`（gitignore）から読む。リポジトリに置くのは `.env.example` だけ。pre-commit で混入を検査する |
 
-Identity Center のユーザーを分けられない場合（仕事の案件など）は、Claude Code の sandbox で `~/.aws` を拒否し、人が `aws configure export-credentials` で作った短命なロールの認証情報だけを環境変数で渡す。sandbox が効くのは Bash とその子プロセスだけなので、組み込みの Read ツールには `Read(~/.aws/**)` の deny も併せて設定する。認証情報は 1 時間ほどで切れるので、切れたら人が作り直して Claude を再起動する（`claude --resume` で続きから）。
+**この方式の限界（受け入れたリスク）**: 確認ルールは Claude が実行する Bash のコマンドの文字列に対して効く。Python（boto3）や Node の SDK、シェルスクリプトの中から AWS を呼ぶと、ルールを通らずに実行される。Claude が悪意なく、スクリプトを書いてそれを実行する形で削除することはありうる。`aws login` したユーザーが管理者なら、その被害の範囲はアカウント全体になる。
 
-もっと強く守る必要が出てきたら、Claude Code の sandbox で `~/.secrets` と `~/.aws` の読み取りを OS レベルで拒否する。ただしその場合、Claude が実行する aws や API のスクリプトは動かなくなるので、それらは人が実行する。
+**強化したくなったときの選択肢**（今は採らない）:
+- 実験用の sandbox アカウントを AWS Organizations で分け、dev ホストではそこにだけ `aws login` する
+- IAM の変更を禁止した Claude 用の IAM ユーザーを作り、dev ホストではそのユーザーで `aws login` する
+- Claude Code の sandbox で `~/.aws` を拒否し、人が実行するコマンドだけが AWS に触れるようにする
 
 ### 2.2 具体的な扱い
-- **AWS**: 上の「Claude 用のユーザー」で `aws configure sso` をしてプロファイルを作り、`.envrc` の `AWS_PROFILE` で選ぶ。dev ホストには SSH で入っていてブラウザのリダイレクトが使えないので、ログインは `aws sso login --use-device-code` で行う。SSO が使えないアカウントだけ aws-vault（`pass` か file backend）を使う
+- **AWS**: dev ホストには SSH で入っていてブラウザが無いので、`aws login --remote` を使う（表示された URL を Mac のブラウザで開き、コードを貼り付ける）。アカウントやプロファイルを使い分けるときは、`.envrc` の `AWS_PROFILE` で選ぶ。予算のアラート（AWS Budgets）を設定して、想定外の課金に早く気づけるようにする
 - **API トークン**（LMS などの自動化）: 同じく `~/.secrets/<project>.env` から読み込む。トークンは、できるだけ読み取り専用や対象を絞ったものを発行する
 - **Discord の webhook の URL** も秘密として `~/.secrets/` に置く
 - **仕事用**: コードは `~/work/`、秘密は `~/.secrets/work/` に置く。ただし、**同じ Unix ユーザーなので強制力はない**（趣味のプロジェクトで動く Claude や依存パッケージからも読める）。案件に守秘の条件がある場合は、別の Unix ユーザーに分ける。仕事のコードに Claude Code を使ってよいかは、案件ごとに確認する
+
+### 2.3 確認ルール（Claude Code の permissions.ask）
+ユーザー設定（home-manager で配布）に入れる。次の種類のコマンドは、Claude が実行する前に毎回人に確認する。具体的なパターンは実装のときに、今の Claude Code の書き方に合わせて決め、テストする。
+
+| 種類 | 例 |
+|---|---|
+| 削除・停止 | `aws * delete*`、`aws * terminate*`、`aws * remove*`、`aws s3 rm`、`aws s3 rb`、`aws cloudformation delete-stack` |
+| 権限・公開範囲の変更 | `aws iam *`、`aws organizations *`、`aws * put-*-policy`、`aws * put-bucket-acl`、`aws sts assume-role` |
+| IaC の反映 | `terraform apply` / `destroy`、`cdk deploy` / `destroy`、`sam deploy`、`pulumi up` / `destroy`、`aws cloudformation deploy` |
+
+読み取り（`describe`、`list`、`get`）と、作業用のリソースの作成は確認しない。止めすぎると、確認に慣れて中身を見ずに許可してしまうため。
 
 ## 3. 検証基盤
 
@@ -109,7 +123,7 @@ agent-devkit/
 | Phase | 内容 | 完了条件（確かめ方） |
 |---|---|---|
 | 1 | リモート開発環境（home-manager、mosh、tmux、通知） | Mac から mosh で入れる。Wi-Fi を切り替えても Mac をスリープさせても切れない / home-manager で入れたツールがそろう / 再起動の後、tmux の配置が戻る / Claude の入力待ちが Discord に届く |
-| 2 | 認証情報（`~/.secrets/`、AWS SSO、最小権限） | プロジェクトに `cd` すると、AWS（開発用の permission set）と API の認証が通る / Claude のセッションから `aws sso list-accounts` を実行しても開発用のアカウントしか出ず、本番のアカウントへの操作が失敗する / `~/.secrets/*.env` のパーミッションが 600 / わざとトークンを含めたコミットが pre-commit で止まる |
+| 2 | 認証情報（`~/.secrets/`、`aws login --remote`、確認ルール） | dev ホストで `aws login --remote` が通り、Claude から `aws sts get-caller-identity` が成功する / Claude に `aws s3 rb`、`aws iam create-user`、`terraform apply` を頼むと、実行の前に確認が出る / `describe` や `list` は確認なしで通る / `~/.secrets/*.env` のパーミッションが 600 / わざとトークンを含めたコミットが pre-commit で止まる |
 | 3 | 検証のゲート（`just verify` と Stop hook） | わざとテストを壊すと Stop hook が block し、Claude が直して通る / **2 回目の失敗でも block される** / 壊したうえでコミットして止まろうとしても block される / verify が通った後に、同じファイルをもう一度壊しても block される / 5 回続けて失敗すると止まって Discord に通知が届く / `justfile` の無いリポジトリでは何もしない |
 | 4 | 証拠とプレビュー、Web の雛形 | 雛形から作った Web アプリで、`just evidence` のページにデスクトップとモバイルのスクリーンショットがそろい、iPhone から HTTPS で開ける / `just preview` の URL が Discord に届き、iPhone で触れる / CI で `just verify-full` が通る |
 
