@@ -21,7 +21,7 @@ AI コーディングエージェント（Claude Code）と開発するための
 | 項目 | 方針 |
 |---|---|
 | 接続 | **mosh + tmux**。回線の切り替えや Mac のスリープでも切れない。認証は既存の OpenSSH（鍵認証のみ）を使う |
-| mosh の注意点 | ポートは UDP 60000–60010 に絞る（ホスト側の ufw で `tailscale0` からだけ許可）。クライアントは `mosh -p 60000:60010 --server=<home-manager のプロファイル>/bin/mosh-server`（非対話の ssh では home-manager の PATH が通らないため）。UTF-8 のロケールが必須。home-manager の環境変数は非対話の ssh では読まれないので、`LOCALE_ARCHIVE` を設定するラッパー（`bin/mosh-server`）を `--server` に指定する（nixpkgs の mosh で不要なら省く） |
+| mosh の注意点 | ポートは UDP 60000–60010 に絞る（ホスト側の ufw で `tailscale0` からだけ許可）。クライアントは `mosh -p 60000:60010 --server=<home-manager のプロファイル>/bin/mosh-server`（非対話の ssh では home-manager の PATH が通らないため）。UTF-8 のロケールが必須。home-manager の環境変数は非対話の ssh では読まれないので、`LOCALE_ARCHIVE` を設定するラッパー（home-manager が入れる `mosh-server-devkit`）を `--server` に指定する。Mac が送ってくる `LC_CTYPE=UTF-8` は Linux では無効なので、ラッパーで消す |
 | ツールと dotfiles | **Nix の home-manager を単独で使う**（`home/`）。`targets.genericLinux.enable = true`。tmux、mosh、Neovim、direnv + nix-direnv、just、lazygit、ripgrep、fd、jq、awscli2、diff のレビュー用 TUI（候補: tuicr、revdiff） |
 | プロジェクトの環境 | 各プロジェクトに `flake.nix`（devShell）と `.envrc`（`use flake`）を置き、`cd` しただけでツールがそろうようにする。Python は uv、Node は devShell の Node を使う |
 | セッション | プロジェクトごとに tmux のセッションを分ける。夜の電源オフに備えて、tmux-resurrect / continuum で配置を復元し、Claude Code は `claude --resume` で再開する |

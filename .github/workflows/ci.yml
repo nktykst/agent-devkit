@@ -13,4 +13,12 @@ jobs:
       - name: 個人情報の混入チェック (共通パターン)
         run: scripts/check-public.sh
       - name: shellcheck
-        run: shellcheck -S warning scripts/*.sh .githooks/pre-commit
+        run: shellcheck -S warning scripts/*.sh .githooks/pre-commit install.sh
+      - uses: cachix/install-nix-action@v31
+      - name: flake check と home-manager のビルド
+        env:
+          USER: ci
+          HOME: ${{ runner.temp }}/ci-home
+        run: |
+          nix flake check --impure
+          nix build --impure --no-link .#homeConfigurations.default.activationPackage
