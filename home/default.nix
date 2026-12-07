@@ -28,6 +28,8 @@ let
   # Claude Code の Stop hook: just verify のゲート (§3.2)
   agent-devkit-verify-gate = pkgs.writeShellApplication {
     name = "agent-devkit-verify-gate";
+    # jq の式は単一引用符の中に $ を書くので SC2016 を外す
+    excludeShellChecks = [ "SC2016" ];
     runtimeInputs = [ pkgs.jq pkgs.coreutils pkgs.git pkgs.just agent-devkit-discord-send ];
     text = builtins.readFile ../hooks/verify-gate;
   };
