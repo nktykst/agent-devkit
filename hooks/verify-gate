@@ -19,7 +19,15 @@ cwd=$(jq -r '.cwd // empty' <<<"$payload")
 session=$(jq -r '.session_id // "unknown"' <<<"$payload")
 [[ -n $cwd ]] || exit 0
 root=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || exit 0
-(cd "$root" && just --show verify) >/dev/null 2>&1 || exit 0
+# justfile はルートにあるものだけを見る (just は親のディレクトリも探すので、明示する)
+jf=""
+for f in justfile Justfile .justfile; do [[ -f $root/$f ]] && jf="$root/$f" && break; done
+[[ -n $jf ]] || exit 0
+JUST=(just --justfile "$jf" --working-directory "$root")
+# 読めたうえで verify が無いときだけ何もしない。justfile が壊れていて読めないときは、verify の失敗として扱う
+if recipes=$("${JUST[@]}" --summary 2>/dev/null); then
+  [[ " $recipes " == *" verify "* ]] || exit 0
+fi
 
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-devkit/verify"
 mkdir -p "$state_dir"
@@ -75,7 +83,7 @@ fi
 
 out=$(mktemp)
 start=$(date +%s)
-(cd "$root" && timeout -k 10 "$TIMEOUT" just verify) >"$out" 2>&1
+timeout -k 10 "$TIMEOUT" "${JUST[@]}" verify >"$out" 2>&1
 rc=$?
 dur=$(($(date +%s) - start))
 if [[ $rc -eq 0 ]]; then

@@ -39,6 +39,13 @@ R0="$W/nojust"; mkdir -p "$R0"; git -C "$R0" init -q
 check "justfile が無ければ何もしない" pass "$(run "$R0")"
 printf 'build:\n\tfalse\n' >"$R0/justfile"
 check "verify のレシピが無ければ何もしない" pass "$(run "$R0")"
+printf 'verify:\n\tfalse\n' >"$W/justfile"
+rm "$R0/justfile"
+check "親のディレクトリの justfile は見ない" pass "$(run "$R0")"
+rm "$W/justfile"
+printf 'verify:\n\ttrue\n\nbroken syntax ((\n' >"$R0/justfile"
+check "構文の壊れた justfile は block" block "$(run "$R0")"
+rm "$R0/justfile"; rm -rf "$XDG_STATE_HOME"
 [[ $(lines) -eq 0 ]] && check "justfile が無ければ記録もしない" pass "" || check "justfile が無ければ記録もしない" pass "x"
 
 # verify = value.txt が ok であること
