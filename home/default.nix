@@ -13,11 +13,25 @@ let
     if [ "''${LC_CTYPE:-}" = "UTF-8" ]; then unset LC_CTYPE; fi
     exec ${pkgs.mosh}/bin/mosh-server "$@"
   '';
+  # Discord の webhook に送る共通の部品
+  agent-devkit-discord-send = pkgs.writeShellApplication {
+    name = "agent-devkit-discord-send";
+    runtimeInputs = [ pkgs.jq pkgs.curl pkgs.coreutils pkgs.gnused ];
+    text = builtins.readFile ../hooks/discord-send;
+  };
   # Claude Code の Notification hook から Discord に通知する
   agent-devkit-notify = pkgs.writeShellApplication {
     name = "agent-devkit-notify";
-    runtimeInputs = [ pkgs.jq pkgs.curl pkgs.coreutils pkgs.gnused pkgs.git ];
+    runtimeInputs = [ pkgs.jq pkgs.coreutils pkgs.git agent-devkit-discord-send ];
     text = builtins.readFile ../hooks/notify;
+  };
+  # Claude Code の Stop hook: just verify のゲート (§3.2)
+  agent-devkit-verify-gate = pkgs.writeShellApplication {
+    name = "agent-devkit-verify-gate";
+    # jq の式は単一引用符の中に $ を書くので SC2016 を外す
+    excludeShellChecks = [ "SC2016" ];
+    runtimeInputs = [ pkgs.jq pkgs.coreutils pkgs.git pkgs.just agent-devkit-discord-send ];
+    text = builtins.readFile ../hooks/verify-gate;
   };
 in
 {
@@ -31,6 +45,8 @@ in
     mosh
     mosh-server-devkit
     agent-devkit-notify
+    agent-devkit-verify-gate
+    agent-devkit-discord-send
     neovim
     just
     lazygit

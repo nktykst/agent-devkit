@@ -25,20 +25,43 @@ fi
 
 step "3. Claude Code の hook"
 settings="$HOME/.claude/settings.json"
-cmd="$HOME/.nix-profile/bin/agent-devkit-notify"
 mkdir -p "$HOME/.claude"
 [[ -s $settings ]] || echo '{}' >"$settings"
 jq empty "$settings" 2>/dev/null || { echo "$settings が JSON として読めません。直してから再実行してください"; exit 1; }
-if jq -e --arg c "$cmd" '[.hooks.Notification[]?.hooks[]?.command] | index($c)' "$settings" >/dev/null; then
-  echo "設定済み"
-else
-  cp "$settings" "$settings.bak-$(date +%Y%m%d%H%M%S)"
+backed_up=false
+
+# add_hook <イベント> <コマンド> <hook の JSON>: 同じコマンドが無ければ足す (他のツールの hook は残す)
+add_hook() {
+  local event=$1 cmd=$2 hook=$3 tmp
+  if jq -e --arg e "$event" --arg c "$cmd" '[.hooks[$e][]?.hooks[]?.command] | index($c)' "$settings" >/dev/null; then
+    if jq -e --arg e "$event" --argjson h "$hook" '[.hooks[$e][]?.hooks[]? | select(.command == $h.command)] | all(. == $h)' "$settings" >/dev/null; then
+      echo "$event: 設定済み"
+      return
+    fi
+    # 同じコマンドで設定 (timeout など) が古ければ置き換える
+    if ! $backed_up; then cp "$settings" "$settings.bak-$(date +%Y%m%d%H%M%S)"; backed_up=true; fi
+    tmp=$(mktemp "$settings.XXXXXX")
+    jq --arg e "$event" --argjson h "$hook" '.hooks[$e] |= map(.hooks |= map(if .command == $h.command then $h else . end))' "$settings" >"$tmp"
+    cat "$tmp" >"$settings" && rm -f "$tmp"
+    echo "$event: 更新しました"
+    return
+  fi
+  if ! $backed_up; then
+    cp "$settings" "$settings.bak-$(date +%Y%m%d%H%M%S)"
+    backed_up=true
+  fi
   tmp=$(mktemp "$settings.XXXXXX")
-  jq --arg c "$cmd" '.hooks.Notification = ((.hooks.Notification // []) + [{hooks: [{type: "command", command: $c, async: true, timeout: 10}]}])' \
-    "$settings" >"$tmp"
+  jq --arg e "$event" --argjson h "$hook" '.hooks[$e] = ((.hooks[$e] // []) + [{hooks: [$h]}])' "$settings" >"$tmp"
   cat "$tmp" >"$settings" && rm -f "$tmp"  # シンボリックリンクでもリンク先に書く
-  echo "Notification hook を足しました"
-fi
+  echo "$event: 足しました"
+}
+
+bin="$HOME/.nix-profile/bin"
+add_hook Notification "$bin/agent-devkit-notify" \
+  "$(jq -n --arg c "$bin/agent-devkit-notify" '{type: "command", command: $c, async: true, timeout: 10}')"
+# verify は同期で待つ (block を返すため)。上限は verify 自体のタイムアウト (600 秒 + kill までの 10 秒) と木のハッシュの時間より長くする
+add_hook Stop "$bin/agent-devkit-verify-gate" \
+  "$(jq -n --arg c "$bin/agent-devkit-verify-gate" '{type: "command", command: $c, timeout: 700}')"
 
 mkdir -p "$HOME/.secrets" && chmod 700 "$HOME/.secrets"
 [[ -r $HOME/.secrets/discord.env ]] || echo "メモ: 通知を使うには ~/.secrets/discord.env に DISCORD_WEBHOOK_URL=... を書く (chmod 600)"
