@@ -90,11 +90,13 @@ AI コーディングエージェント（Claude Code）と開発するための
 
 ### 3.2 層
 1. **自動のゲート（Stop hook）**
-   - Claude が作業を終えようとするたびに、`justfile` があれば `just verify` を実行する。`justfile` が無いリポジトリでは何もしない
+   - Claude が作業を終えようとするたびに、`justfile` に `verify` のレシピがあれば `just verify` を実行する。レシピが無いリポジトリでは何もしない
    - 省略してよいのは「最後に verify が通ったときと、作業ツリーの**内容**がまったく同じ」場合だけ。内容のハッシュは、一時的な index に `git add -A` してから `git write-tree` で得る（追跡していないファイルも含み、HEAD やコミットの有無に左右されない）。「変更があるか」や `git status` の出力で判断すると、コミットしてから止まったときや、同じファイルをもう一度書き換えたときに素通りする
    - 失敗したら `{"decision": "block", "reason": <失敗の要約>}` を返して、完了させずに直させる
    - **`stop_hook_active` で処理を飛ばさない**。飛ばすと、2 回目以降の失敗が素通りする。毎回 verify を実行する
    - 無限ループは、セッションごとの連続失敗の回数で防ぐ。5 回続けて失敗したら完了を許し、「verify が失敗したまま止まった」と Discord に通知する（Claude Code 自体にも連続 continuation の上限がある）
+   - 木のハッシュの限界: `git add -A` は gitignore されていないファイルを毎回 blob としてリポジトリに書く（大きなデータは gitignore する）。サブモジュールの中の未コミットの変更と、gitignore されたファイル（`.env`、生成物）の変化は見ない。verify がファイルを書き換える（整形など）と毎回やり直しになるので、verify は書き換えない検査だけにする
+   - 5 回続けて失敗して止まったときは「諦めた」と記録し、そこから数え直す（次の Stop からはまた block する）。Discord に送るのは要約だけで、verify の出力は送らない（秘密が含まれうる）。Claude に返す出力は区切りで囲み、指示ではないと書く
    - 結果は、worktree ごとに記録する（成否、時刻、セッション、木のハッシュ、連続失敗の回数）。置き場所は `$XDG_STATE_HOME/agent-devkit/verify/` で、1 回ごとに 1 行を JSON Lines で足していく（履歴を残す）。§6 のダッシュボードもこれを読む
    - これで保証できるのは「検証を実行して通った」ことまで。正しさは 2〜4 で確かめる
 2. **証拠の収集**（`just evidence`）
@@ -134,7 +136,7 @@ agent-devkit/
 |---|---|---|
 | 1 | リモート開発環境（home-manager、mosh、tmux、通知） | Mac から mosh で入れる。Wi-Fi を切り替えても Mac をスリープさせても切れない / home-manager で入れたツールがそろう / 再起動の後、tmux の配置が戻る / Claude の入力待ちが Discord に届く |
 | 2 | 認証情報（`~/.secrets/`、`aws login --remote`、確認の hook） | dev ホストで `aws login --remote` が通り、Claude から `aws sts get-caller-identity` が成功する / 次のコマンドを Claude に頼むと、実行の前に確認が出る（**試すときは、存在しない名前や空の Terraform など、実行されても困らない対象を使う**）: `aws s3 rb s3://<存在しない名前>`、`aws --profile x s3 sync . s3://<存在しない名前> --delete`、`aws iam create-user --user-name <存在しない名前>`、`npx cdk deploy`、`cd infra && terraform apply`（空の構成）/ `aws iam list-users` や `describe` は確認なしで通る / `~/.secrets/*.env` のパーミッションが 600 / わざとトークンを含めたコミットが pre-commit で止まる |
-| 3 | 検証のゲート（`just verify` と Stop hook） | わざとテストを壊すと Stop hook が block し、Claude が直して通る / **2 回目の失敗でも block される** / 壊したうえでコミットして止まろうとしても block される / verify が通った後に、同じファイルをもう一度壊しても block される / 5 回続けて失敗すると止まって Discord に通知が届く / `justfile` の無いリポジトリでは何もしない / verify を実行するたびに、記録（§3.2 の JSON Lines）に 1 行が足される |
+| 3 | 検証のゲート（`just verify` と Stop hook） | わざとテストを壊すと Stop hook が block し、Claude が直して通る / **2 回目の失敗でも block される** / 壊したうえでコミットして止まろうとしても block される / verify が通った後に、同じファイルをもう一度壊しても block される / 5 回続けて失敗すると止まって Discord に通知が届く / `verify` のレシピの無いリポジトリでは何もしない / verify を実行するたびに、記録（§3.2 の JSON Lines）に 1 行が足される |
 | 4 | 管制ダッシュボード（§6。エージェント、使用量、プロジェクト、verify の結果と履歴まで） | 2 つのプロジェクトで Claude Code を同時に動かすと、両方が「作業中」と出る / 片方に許可を求めさせると「入力待ち（許可）」になり、すぐ終わるコマンドを許可すると「作業中」に戻る。長いコマンドをすぐに許可すると、10 秒ほどで「作業中（許可済みと推定）」になる / 応答が終わると「待機」になる / Esc で中断すると 5 分以内に「作業中（応答なし 5 分）」になり、ツールの実行中でなければ 20 分以内に「待機（推定）」になる / kill したセッションが 1 分以内に「終了」になる（`claude -p` の終わりでは実行中の `async` の hook が kill されるので、`Stop` や `SessionEnd` が届かなくても、プロセスの確認で「終了」になればよい） / dev ホストを再起動した後に、古いセッションが残っていない / サブエージェントを起動すると数が増え、終わると減る / `claude -p` を 1 回だけ、OTel の console exporter も有効にして実行し、出力されたトークン量とダッシュボードの集計が一致し、そのプロジェクトに結びついている / 5 時間と 7 日の使用率が、statusline の入力と同じ値で出る / プロジェクトごとに、開いている Issue と PR、CI の状態、作業中の worktree、最後の verify の結果が出る / ダッシュボードを止めても Claude Code の動きと応答の速さが変わらない / 受け口のポートに tailnet の別の端末から届かない / iPhone から HTTPS で画面を開ける / 単体テストがある / verify を通したり壊したりすると、worktree の画面に結果と履歴が出る |
 | 5 | 証拠とプレビュー、Web の雛形（ダッシュボードの中に出す） | 雛形から作った Web アプリで `just evidence` を実行すると、ダッシュボードの worktree の画面に、デスクトップとモバイルのスクリーンショットと Playwright のレポートが出て、iPhone から開ける / コードを変えると、その証拠が「古い」と出る / `.evidence/` の外（`../`、`%2e%2e/`、絶対パス、外を指すシンボリックリンク）とリストに無いプロジェクトは配信されないことを単体テストで確かめる / 証拠のページは画面と別の origin で開き、証拠の中のスクリプトからダッシュボードの API を読めない / `~/work/` の案件は既定で証拠が配信されない / 画面の Playwright のテストがある / `just preview` の URL が Discord に届き、ダッシュボードにも出て、iPhone で触れる / CI で `just verify-full` が通る |
 

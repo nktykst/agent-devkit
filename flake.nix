@@ -9,7 +9,8 @@
     };
   };
 
-  outputs = { nixpkgs, home-manager, ... }:
+  outputs =
+    { nixpkgs, home-manager, ... }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
@@ -23,16 +24,40 @@
         modules = [
           ./home
           {
-            home.username = assert user != ""; user;
-            home.homeDirectory = assert homeDir != ""; homeDir;
+            home.username =
+              assert user != "";
+              user;
+            home.homeDirectory =
+              assert homeDir != "";
+              homeDir;
           }
         ];
       };
 
-      checks.${system}.shellcheck = pkgs.runCommand "shellcheck" { } ''
-        export LANG=C.UTF-8 LOCALE_ARCHIVE=${pkgs.glibcLocales}/lib/locale/locale-archive
-        ${pkgs.shellcheck}/bin/shellcheck -S warning ${./hooks/notify} ${./install.sh}
-        touch $out
-      '';
+      checks.${system} = {
+        shellcheck = pkgs.runCommand "shellcheck" { } ''
+          export LANG=C.UTF-8 LOCALE_ARCHIVE=${pkgs.glibcLocales}/lib/locale/locale-archive
+          ${pkgs.shellcheck}/bin/shellcheck -S warning ${./hooks/notify} ${./hooks/discord-send} ${./hooks/verify-gate} ${./install.sh}
+          touch $out
+        '';
+
+        verify-gate =
+          pkgs.runCommand "verify-gate-test"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.git
+                pkgs.jq
+                pkgs.just
+                pkgs.coreutils
+                pkgs.gnugrep
+              ];
+            }
+            ''
+              cp -r ${./hooks} hooks && cp -r ${./tests} tests
+              bash tests/verify-gate.sh
+              touch $out
+            '';
+      };
     };
 }

@@ -17,6 +17,7 @@ bash ~/src/agent-devkit/install.sh   # 一般ユーザーで実行。冪等
 
 - home-manager でツール（tmux、mosh、Neovim、direnv、just、lazygit、ripgrep、fd、jq、awscli2）を入れる。既存の `.bashrc` と `.gitconfig` は管理せず、`.bashrc` には読み込みの 1 行だけを足す
 - tmux は resurrect / continuum で 15 分ごとに配置を保存し、起動時に復元する
+- Claude Code が作業を終えようとするたびに、リポジトリに `justfile` があれば `just verify` を実行し、通るまで終わらせない（Stop hook。結果は `~/.local/state/agent-devkit/verify/` に残る）
 - Claude Code が入力を待つと Discord に通知する（`~/.secrets/discord.env` に `DISCORD_WEBHOOK_URL=...`）。他のツールの hook は残す
 - 戻すときは `home-manager generations` で前の世代の `activate` を実行する
 
