@@ -1,0 +1,104 @@
+# shellcheck shell=bash
+# Claude Code の Stop hook: 作業を終える前に `just verify` を通させる (設計: docs/design.md §3.2 の 1)
+#
+# - リポジトリのルートに justfile が無ければ何もしない
+# - 作業ツリーの内容のハッシュ (一時的な index に `git add -A` して `git write-tree`) が、
+#   最後に verify が通ったときと同じなら省く。それ以外は毎回実行する (stop_hook_active でも飛ばさない)
+# - 失敗したら {"decision":"block"} を返して直させる。同じセッションで 5 回続けて失敗したら
+#   完了を許し、Discord に通知する
+# - 結果は $XDG_STATE_HOME/agent-devkit/verify/<worktree の id>.jsonl に 1 回 1 行で足す
+# writeShellApplication は errexit を有効にするので、終了コードを自分で扱うために切る
+set +e -uo pipefail
+
+MAX_FAILS="${AGENT_DEVKIT_VERIFY_MAX_FAILS:-5}"
+TIMEOUT="${AGENT_DEVKIT_VERIFY_TIMEOUT:-600}"
+
+payload=$(cat)
+cwd=$(jq -r '.cwd // empty' <<<"$payload")
+session=$(jq -r '.session_id // "unknown"' <<<"$payload")
+[[ -n $cwd ]] || exit 0
+root=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || exit 0
+[[ -f $root/justfile || -f $root/Justfile || -f $root/.justfile ]] || exit 0
+
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-devkit/verify"
+mkdir -p "$state_dir"
+id=$(printf %s "$root" | sha256sum | cut -c1-16)
+log="$state_dir/$id.jsonl"
+
+# 作業ツリーの内容のハッシュ。実際の index は触らない
+tree_hash() {
+  local tmp
+  tmp=$(mktemp)
+  cp "$(git -C "$root" rev-parse --path-format=absolute --git-path index)" "$tmp" 2>/dev/null || : >"$tmp"
+  GIT_INDEX_FILE="$tmp" git -C "$root" add -A >/dev/null 2>&1 &&
+    GIT_INDEX_FILE="$tmp" git -C "$root" write-tree
+  local rc=$?
+  rm -f "$tmp"
+  return $rc
+}
+
+# このセッションで、最後に通ってから何回続けて失敗しているか
+prev_fails=0
+if [[ -f $log ]]; then
+  prev_fails=$(jq -rs --arg s "$session" '
+    map(select(.session == $s)) | reverse
+    | reduce .[] as $x ({n: 0, done: false};
+        if .done then . elif $x.ok then .done = true else .n += 1 end)
+    | .n' "$log" 2>/dev/null || echo 0)
+fi
+
+branch=$(git -C "$root" branch --show-current 2>/dev/null || true)
+record() { # record <ok> <exit_code> <consecutive_fails> <duration_s> <skipped>
+  jq -cn --arg root "$root" --arg branch "$branch" --arg session "$session" --arg tree "$tree" \
+    --argjson ok "$1" --argjson rc "$2" --argjson fails "$3" --argjson dur "$4" --argjson skipped "$5" \
+    '{time: (now | todate), root: $root, branch: $branch, session: $session, tree: $tree,
+      ok: $ok, exit_code: $rc, consecutive_fails: $fails, duration_s: $dur, skipped: $skipped}' >>"$log"
+}
+
+# 最後に通ったときと同じ内容なら省く。失敗が続いていたなら、通った状態に戻ったことを記録して数え直す
+tree=$(tree_hash) || tree=""
+if [[ -n $tree && -f $log ]]; then
+  last_ok=$(jq -rs 'map(select(.ok)) | last | .tree // empty' "$log" 2>/dev/null)
+  if [[ $tree == "$last_ok" ]]; then
+    ((prev_fails > 0)) && record true 0 0 0 true
+    exit 0
+  fi
+fi
+
+out=$(mktemp)
+start=$(date +%s)
+(cd "$root" && timeout "$TIMEOUT" just verify) >"$out" 2>&1
+rc=$?
+dur=$(($(date +%s) - start))
+ok=false
+fails=$((prev_fails + 1))
+if [[ $rc -eq 0 ]]; then
+  ok=true
+  fails=0
+fi
+
+record "$ok" "$rc" "$fails" "$dur" false
+
+if $ok; then
+  rm -f "$out"
+  exit 0
+fi
+
+summary=$(tail -n 40 "$out" | cut -c1-300)
+rm -f "$out"
+if ((fails >= MAX_FAILS)); then
+  printf '⚠️ **%s%s**: just verify が %s 回続けて失敗したまま止まりました\n```\n%s\n```' \
+    "$(basename "$root")" "${branch:+ ($branch)}" "$fails" "$(tail -n 15 <<<"$summary")" |
+    agent-devkit-discord-send
+  jq -n --arg m "just verify が ${fails} 回続けて失敗したため、ゲートを外して止まります。人が確かめてください。" \
+    '{systemMessage: $m}'
+  exit 0
+fi
+
+reason="just verify が失敗しました (exit ${rc}、連続 ${fails} 回目)。原因を直して、通るまで続けてください。テストを消したり弱めたりして通すのは禁止です。
+--- 出力の末尾 ---
+${summary}"
+[[ $rc -eq 124 ]] && reason="just verify が ${TIMEOUT} 秒で終わりませんでした (連続 ${fails} 回目)。verify は速いものだけにしてください。
+${summary}"
+jq -n --arg r "$reason" '{decision: "block", reason: $r}'
+exit 0
