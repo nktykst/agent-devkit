@@ -1,0 +1,38 @@
+{
+  description = "agent-devkit: 持ち運べる開発環境 (home-manager を単独で使う)";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    home-manager = {
+      url = "github:nix-community/home-manager";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs = { nixpkgs, home-manager, ... }:
+    let
+      system = "x86_64-linux";
+      pkgs = nixpkgs.legacyPackages.${system};
+      # ユーザー名とホームは repo に書かず、実行時の環境から取る (--impure が要る)
+      user = builtins.getEnv "USER";
+      homeDir = builtins.getEnv "HOME";
+    in
+    {
+      homeConfigurations.default = home-manager.lib.homeManagerConfiguration {
+        inherit pkgs;
+        modules = [
+          ./home
+          {
+            home.username = assert user != ""; user;
+            home.homeDirectory = assert homeDir != ""; homeDir;
+          }
+        ];
+      };
+
+      checks.${system}.shellcheck = pkgs.runCommand "shellcheck" { } ''
+        export LANG=C.UTF-8 LOCALE_ARCHIVE=${pkgs.glibcLocales}/lib/locale/locale-archive
+        ${pkgs.shellcheck}/bin/shellcheck -S warning ${./hooks/notify} ${./install.sh}
+        touch $out
+      '';
+    };
+}
