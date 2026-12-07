@@ -49,10 +49,10 @@ add_hook() {
 
 bin="$HOME/.nix-profile/bin"
 add_hook Notification "$bin/agent-devkit-notify" \
-  "{\"type\":\"command\",\"command\":\"$bin/agent-devkit-notify\",\"async\":true,\"timeout\":10}"
-# verify は同期で待つ (block を返すため)。上限は verify 自体のタイムアウト (600 秒) より長くする
+  "$(jq -n --arg c "$bin/agent-devkit-notify" '{type: "command", command: $c, async: true, timeout: 10}')"
+# verify は同期で待つ (block を返すため)。上限は verify 自体のタイムアウト (600 秒 + kill までの 10 秒) より長くする
 add_hook Stop "$bin/agent-devkit-verify-gate" \
-  "{\"type\":\"command\",\"command\":\"$bin/agent-devkit-verify-gate\",\"timeout\":660}"
+  "$(jq -n --arg c "$bin/agent-devkit-verify-gate" '{type: "command", command: $c, timeout: 660}')"
 
 mkdir -p "$HOME/.secrets" && chmod 700 "$HOME/.secrets"
 [[ -r $HOME/.secrets/discord.env ]] || echo "メモ: 通知を使うには ~/.secrets/discord.env に DISCORD_WEBHOOK_URL=... を書く (chmod 600)"
