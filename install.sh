@@ -11,7 +11,7 @@ step() { printf '\n== %s\n' "$*"; }
 command -v nix >/dev/null || { echo "nix がありません"; exit 1; }
 
 step "1. home-manager"
-out=$(nix build --no-link --print-out-paths --impure "$REPO#homeConfigurations.default.activationPackage")
+out=$(nix build --extra-experimental-features 'nix-command flakes' --no-link --print-out-paths --impure "$REPO#homeConfigurations.default.activationPackage")
 HOME_MANAGER_BACKUP_EXT=hm-bak "$out/activate"
 
 step "2. ~/.bashrc"
@@ -28,6 +28,7 @@ settings="$HOME/.claude/settings.json"
 cmd="$HOME/.nix-profile/bin/agent-devkit-notify"
 mkdir -p "$HOME/.claude"
 [[ -s $settings ]] || echo '{}' >"$settings"
+jq empty "$settings" 2>/dev/null || { echo "$settings が JSON として読めません。直してから再実行してください"; exit 1; }
 if jq -e --arg c "$cmd" '[.hooks.Notification[]?.hooks[]?.command] | index($c)' "$settings" >/dev/null; then
   echo "設定済み"
 else
@@ -35,7 +36,7 @@ else
   tmp=$(mktemp "$settings.XXXXXX")
   jq --arg c "$cmd" '.hooks.Notification = ((.hooks.Notification // []) + [{hooks: [{type: "command", command: $c, async: true, timeout: 10}]}])' \
     "$settings" >"$tmp"
-  mv "$tmp" "$settings"
+  cat "$tmp" >"$settings" && rm -f "$tmp"  # シンボリックリンクでもリンク先に書く
   echo "Notification hook を足しました"
 fi
 

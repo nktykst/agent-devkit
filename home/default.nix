@@ -6,6 +6,8 @@ let
   # Nix の glibc にはロケールのデータが無いため LOCALE_ARCHIVE を渡す。
   # Mac は LC_CTYPE=UTF-8 を送ってくることがあり、Linux では無効な値なので消す。
   mosh-server-devkit = pkgs.writeShellScriptBin "mosh-server-devkit" ''
+    # mosh の `-- tmux ...` も Nix のツールで動くよう、PATH を通してから起動する
+    export PATH="$HOME/.nix-profile/bin:$PATH"
     export LOCALE_ARCHIVE=${pkgs.glibcLocales}/lib/locale/locale-archive
     export LANG="''${LANG:-C.UTF-8}"
     if [ "''${LC_CTYPE:-}" = "UTF-8" ]; then unset LC_CTYPE; fi
@@ -14,7 +16,7 @@ let
   # Claude Code の Notification hook から Discord に通知する
   agent-devkit-notify = pkgs.writeShellApplication {
     name = "agent-devkit-notify";
-    runtimeInputs = [ pkgs.jq pkgs.curl pkgs.coreutils ];
+    runtimeInputs = [ pkgs.jq pkgs.curl pkgs.coreutils pkgs.gnused pkgs.git ];
     text = builtins.readFile ../hooks/notify;
   };
 in
