@@ -1,0 +1,35 @@
+# shellcheck shell=bash
+# Claude Code の Notification hook: 人の入力を待っているときに Discord へ送る。
+# home-manager が writeShellApplication で包む (set -euo pipefail、jq と curl が PATH にある)。
+# 何があっても標準出力には何も出さず、0 で終える (Claude Code の動きに影響させない)。
+# Webhook の URL は ~/.secrets/discord.env の DISCORD_WEBHOOK_URL (無ければ何もしない)。
+
+main() {
+  local payload type message cwd project branch env_file url text
+  payload=$(cat)
+  type=$(jq -r '.notification_type // empty' <<<"$payload")
+  case "$type" in
+    permission_prompt) text="許可を待っています" ;;
+    idle_prompt) text="次の指示を待っています" ;;
+    elicitation_dialog | elicitation_url_dialog) text="入力を待っています" ;;
+    *) return 0 ;;
+  esac
+
+  env_file="${AGENT_DEVKIT_SECRETS:-$HOME/.secrets}/discord.env"
+  [[ -r $env_file ]] || return 0
+  url=$(sed -n 's/^DISCORD_WEBHOOK_URL=//p' "$env_file" | tr -d '"'"'" | head -n1)
+  [[ $url == https://discord.com/api/* ]] || return 0
+
+  message=$(jq -r '.message // empty' <<<"$payload")
+  cwd=$(jq -r '.cwd // empty' <<<"$payload")
+  project=$(basename "$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || echo "$cwd")")
+  branch=$(git -C "$cwd" branch --show-current 2>/dev/null || true)
+  [[ -n $branch ]] && project="$project ($branch)"
+
+  jq -n --arg c "🔔 **$project**: $text${message:+
+> $message}" '{content: $c, allowed_mentions: {parse: []}}' |
+    curl -fsS -m 5 -H 'Content-Type: application/json' -d @- "$url" >/dev/null
+}
+
+main >/dev/null 2>&1 || true
+exit 0
