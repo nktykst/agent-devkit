@@ -1,6 +1,6 @@
 # agent-devkit 設計書 v1
 
-最終更新: 2026-12-06
+最終更新: 2026-12-07
 
 AI コーディングエージェント（Claude Code）と開発するための、**持ち運べる開発環境**と**検証基盤**。開発用のマシン（以下 **dev ホスト**。今は自宅の Ubuntu 機）に SSH で入り、開発をすべてそこで行う。手元の Mac は画面とキーボードだけにする。
 
@@ -123,6 +123,7 @@ agent-devkit/
 ├─ hooks/         # Claude Code の hook（verify のゲート、AWS の確認、通知）
 ├─ bin/           # just port / preview / evidence から呼ぶ小さなスクリプト
 ├─ templates/web/ # 新規プロジェクトの雛形
+├─ dashboard/     # 複数プロジェクトの管制ダッシュボード（§6）
 └─ local.example/ # 個人の値の雛形（実物は local/、gitignore）
 ```
 
@@ -134,10 +135,56 @@ agent-devkit/
 | 2 | 認証情報（`~/.secrets/`、`aws login --remote`、確認の hook） | dev ホストで `aws login --remote` が通り、Claude から `aws sts get-caller-identity` が成功する / 次のコマンドを Claude に頼むと、実行の前に確認が出る（**試すときは、存在しない名前や空の Terraform など、実行されても困らない対象を使う**）: `aws s3 rb s3://<存在しない名前>`、`aws --profile x s3 sync . s3://<存在しない名前> --delete`、`aws iam create-user --user-name <存在しない名前>`、`npx cdk deploy`、`cd infra && terraform apply`（空の構成）/ `aws iam list-users` や `describe` は確認なしで通る / `~/.secrets/*.env` のパーミッションが 600 / わざとトークンを含めたコミットが pre-commit で止まる |
 | 3 | 検証のゲート（`just verify` と Stop hook） | わざとテストを壊すと Stop hook が block し、Claude が直して通る / **2 回目の失敗でも block される** / 壊したうえでコミットして止まろうとしても block される / verify が通った後に、同じファイルをもう一度壊しても block される / 5 回続けて失敗すると止まって Discord に通知が届く / `justfile` の無いリポジトリでは何もしない |
 | 4 | 証拠とプレビュー、Web の雛形 | 雛形から作った Web アプリで、`just evidence` のページにデスクトップとモバイルのスクリーンショットがそろい、iPhone から HTTPS で開ける / `just preview` の URL が Discord に届き、iPhone で触れる / CI で `just verify-full` が通る |
+| 5 | 管制ダッシュボード（§6） | 2 つのプロジェクトで Claude Code を同時に動かすと、画面に 2 つが「作業中」と出る。片方が許可を待つと「入力待ち」に変わり、終わると消える / サブエージェントを起動すると、親のセッションの下に数が出る / 1 日のトークン量が、プロジェクトとモデルごとに出る。OTel の値と、テスト用のセッションで送った量が合う / 5 時間と 7 日の使用率が、statusline の表示と同じ値で出る / プロジェクトごとに、開いている Issue と PR、CI の状態、作業中の worktree、最後の verify の結果が出る / ダッシュボードを止めても Claude Code の動作は変わらない（hook はすぐ戻る）/ iPhone から HTTPS で開ける / 集計の部分には、作り物のデータを使ったテストがある |
 
 ホスト側の準備（ufw で mosh のポートを開ける、tailnet の外から届かないことの確認）は home-infra で行う。Phase 1 の前提になる。
 
-## 6. 未決事項
+## 6. 管制ダッシュボード
+
+複数のプロジェクトを AI エージェントで並行に進めるとき、**全体の状況を 1 画面で見る**ためのもの。tmux のウィンドウを順に覗いて回らなくても、どこが進んでいて、どこが人を待っていて、トークンをどれだけ使っているかがわかるようにする。
+
+### 6.1 見るもの
+
+| 区分 | 内容 |
+|---|---|
+| エージェント | 今動いている Claude Code のセッションの一覧。プロジェクト、worktree（ブランチ）、状態（**作業中 / 入力待ち / 待機**）、最後の動きからの経過時間、動いているサブエージェントの数。全体の「作業中」と「入力待ち」の数を一番上に出す |
+| 使用量 | プランの上限に対する使用率（5 時間と 7 日）と、リセットまでの時間。トークン量（input / output / キャッシュ）を、日・プロジェクト・モデル・メインかサブエージェントか、で集計する |
+| プロジェクト | 開いている Issue と PR、CI の状態、作業中の worktree、最後の `just verify` の結果と時刻。最近の commit |
+| 通知の履歴 | 入力待ち・verify の打ち切りなど、Discord に送ったものと同じ出来事 |
+
+v1 は**見るだけ**にする。画面から Claude に指示したり、許可を出したりはしない（ダッシュボードが乗っ取られたときの被害を小さくするため）。
+
+### 6.2 データの集め方
+
+すべて**公式に文書化された口**から取る。セッションの記録（`~/.claude/projects/` の jsonl）の中身は内部の形式で、版によって変わるとされているので、集計には使わない（セッションの一覧と、画面からのリンク先にだけ使う）。
+
+| 何を | どこから |
+|---|---|
+| セッションの状態 | Claude Code の **hook**（`hooks/dash-event`）。`SessionStart`、`UserPromptSubmit`、`PreToolUse`（作業中に戻ったことを知るため）、`Notification`（`permission_prompt`、`idle_prompt` などで入力待ち）、`Stop` / `StopFailure`、`SubagentStart` / `SubagentStop`、`SessionEnd`。共通の項目 `session_id`、`cwd`、`hook_event_name`、`agent_id` を送る |
+| 生きているか | hook の届かない終わり方（kill、電源オフ）に備え、プロセスを定期的に確かめる。一定時間動きがなく、プロセスもないセッションは「終了」にする |
+| トークン量 | Claude Code の **OpenTelemetry** の出力（`CLAUDE_CODE_ENABLE_TELEMETRY=1`、`OTEL_METRICS_EXPORTER=otlp`、送り先は `127.0.0.1` のダッシュボード）。`claude_code.token.usage`（`type` = input / output / cacheRead / cacheCreation、属性に `model`、`query_source`）と `claude_code.cost.usage` |
+| プランの使用率 | **statusline** の入力の `rate_limits.five_hour` / `seven_day`（`used_percentage`、`resets_at`）。statusline のスクリプトが、表示のついでに最新の値をダッシュボードに送る（または一時ファイルに書く）。Pro / Max の契約で、最初の応答の後にだけ入る。無ければ「不明」と出す |
+| プロジェクト | ローカルの git（worktree、commit）と、GitHub の API（`gh`。Issue・PR・CI）。GitHub は数分おきにまとめて取り、レート制限に気をつける |
+| verify の結果 | Phase 3 の Stop hook が残す結果（成否、時刻、木のハッシュ） |
+
+hook と statusline からの送信は、**短いタイムアウトで投げっぱなしにし、失敗しても何も出さずに終える**。ダッシュボードが止まっていても、Claude Code の動きを遅くしたり止めたりしない。
+
+### 6.3 構成
+
+- dev ホストで動く 1 つのサーバー（Python、FastAPI、SQLite）。hook と statusline からのイベント、OTLP（HTTP）を受け取り、SQLite に貯める。画面は Server-Sent Events で更新する
+- `127.0.0.1` だけで待ち受け、`tailscale serve` で tailnet に HTTPS で出す（§1 のアプリの公開と同じ）。iPhone でも見やすい画面にする
+- home-manager の systemd ユーザー unit で常駐させる。夜の電源オフの後も、朝の起動で戻る
+- イベントを受け取る口には、ローカルのトークン（`~/.secrets/` に置く）を付ける。同じホストの別のプロセスから偽のイベントを入れられないようにする
+- 古いイベントは一定期間で消す。集計した数字は残す
+
+### 6.4 プライバシーとテスト
+
+- ダッシュボードのデータ（プロジェクト名、ブランチ名、プロンプトの一部など）は dev ホストの中だけに置き、git に入れない。画面は tailnet の中だけで見える
+- OTel のログ（プロンプトの中身を含みうる）は使わない。メトリクスだけを受ける。`OTEL_LOG_USER_PROMPTS` は有効にしない
+- テストには作り物のイベントと OTLP のデータを使う。集計（状態の遷移、トークンの合計、プロセスが消えたときの扱い）を単体テストで確かめる。画面は Phase 4 の仕組み（Playwright のスクリーンショット）で確かめる
+
+## 7. 未決事項
 - [ ] 仕事の案件で Claude Code を使ってよいか（案件ごと）。守秘の条件があれば、別の Unix ユーザーに分ける
 - [ ] CI の場所。個人のリポジトリは GitHub Actions、仕事の案件は案件のルールに従う。CI で Nix を入れる手順
 - [ ] diff のレビュー用 TUI をどれにするか（tuicr / revdiff を実際に試して決める）
+- [ ] ダッシュボードから操作できるようにするか（入力待ちの tmux ペインを開くリンク、許可の承認など）。v1 は見るだけ
