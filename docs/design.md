@@ -95,17 +95,17 @@ AI コーディングエージェント（Claude Code）と開発するための
    - 失敗したら `{"decision": "block", "reason": <失敗の要約>}` を返して、完了させずに直させる
    - **`stop_hook_active` で処理を飛ばさない**。飛ばすと、2 回目以降の失敗が素通りする。毎回 verify を実行する
    - 無限ループは、セッションごとの連続失敗の回数で防ぐ。5 回続けて失敗したら完了を許し、「verify が失敗したまま止まった」と Discord に通知する（Claude Code 自体にも連続 continuation の上限がある）
-   - 結果は、セッションと worktree ごとに記録する（成否、時刻、木のハッシュ、連続失敗の回数）。置き場所は `$XDG_STATE_HOME/agent-devkit/verify/` の JSON。§6 のダッシュボードもこれを読む
+   - 結果は、worktree ごとに記録する（成否、時刻、セッション、木のハッシュ、連続失敗の回数）。置き場所は `$XDG_STATE_HOME/agent-devkit/verify/` で、1 回ごとに 1 行を JSON Lines で足していく（履歴を残す）。§6 のダッシュボードもこれを読む
    - これで保証できるのは「検証を実行して通った」ことまで。正しさは 2〜4 で確かめる
 2. **証拠の収集**（`just evidence`）
    - 共通: diff の要約、実行したコマンドとその出力、テストの結果
    - Web: Playwright の HTML レポート。主な画面について、デスクトップ（Chromium）とモバイル（WebKit の iPhone 相当のエミュレーション）のスクリーンショット・動画・trace、コンソールのエラーを集める。エミュレーションは Safari そのものではないので、最後は実機（5）で確かめる
    - ML: 小さいデータでの短い学習と、指標の JSON・グラフ
    - CLI・自動化: 代表的な入力に対する出力のスナップショット（golden file）。外部 API はモックでのテストと、本物に対する dry-run を分ける
-   - 配信: `.evidence/` を `tailscale serve` で HTTPS で出し、Mac や iPhone で開く
+   - 配信: **管制ダッシュボード（§6）の worktree の画面で見る**。証拠のための別の画面は作らない。`.evidence/<branch>/` には `manifest.json`（作った時刻、commit、木のハッシュ、項目の一覧）を置き、ダッシュボードはそれを読んで並べる。`.evidence/` は雛形の `.gitignore` に入れる（入れないと、証拠を書くだけで木のハッシュが変わる）
 3. **独立したレビュー**: 実装の文脈を持たないサブエージェントに、diff・設計書・証拠だけを渡してレビューさせる
-4. **人のレビュー**: 証拠のページを見てから、tmux の中のレビュー用 TUI で diff に行ごとのコメントを付け、そのまま Claude に返す
-5. **実機での確認**（Web）: `just preview` で worktree ごとにアプリを起動し、URL を Discord に通知する。iPhone で実際に触って確かめる
+4. **人のレビュー**: ダッシュボードの worktree の画面で証拠を見てから、tmux の中のレビュー用 TUI で diff に行ごとのコメントを付け、そのまま Claude に返す
+5. **実機での確認**（Web）: `just preview` で worktree ごとにアプリを起動し、URL を Discord に通知する。URL は `$XDG_STATE_HOME/agent-devkit/preview/` に worktree ごとに記録し、ダッシュボードの worktree の画面にも出す。`just preview-stop` で記録も消す。iPhone で実際に触って確かめる
 
 ### 3.3 Playwright の固定
 dev ホストの Ubuntu は Playwright の公式サポートの範囲外になることがあるので、ブラウザは npm で入れず、**nixpkgs の `playwright-driver.browsers` を使う**。npm の `@playwright/test` は、それと同じバージョンに固定する。雛形でこの組み合わせを決めておく。
@@ -134,15 +134,15 @@ agent-devkit/
 |---|---|---|
 | 1 | リモート開発環境（home-manager、mosh、tmux、通知） | Mac から mosh で入れる。Wi-Fi を切り替えても Mac をスリープさせても切れない / home-manager で入れたツールがそろう / 再起動の後、tmux の配置が戻る / Claude の入力待ちが Discord に届く |
 | 2 | 認証情報（`~/.secrets/`、`aws login --remote`、確認の hook） | dev ホストで `aws login --remote` が通り、Claude から `aws sts get-caller-identity` が成功する / 次のコマンドを Claude に頼むと、実行の前に確認が出る（**試すときは、存在しない名前や空の Terraform など、実行されても困らない対象を使う**）: `aws s3 rb s3://<存在しない名前>`、`aws --profile x s3 sync . s3://<存在しない名前> --delete`、`aws iam create-user --user-name <存在しない名前>`、`npx cdk deploy`、`cd infra && terraform apply`（空の構成）/ `aws iam list-users` や `describe` は確認なしで通る / `~/.secrets/*.env` のパーミッションが 600 / わざとトークンを含めたコミットが pre-commit で止まる |
-| 3 | 検証のゲート（`just verify` と Stop hook） | わざとテストを壊すと Stop hook が block し、Claude が直して通る / **2 回目の失敗でも block される** / 壊したうえでコミットして止まろうとしても block される / verify が通った後に、同じファイルをもう一度壊しても block される / 5 回続けて失敗すると止まって Discord に通知が届く / `justfile` の無いリポジトリでは何もしない / verify の記録（§3.2 の JSON）が残る |
-| 4 | 証拠とプレビュー、Web の雛形 | 雛形から作った Web アプリで、`just evidence` のページにデスクトップとモバイルのスクリーンショットがそろい、iPhone から HTTPS で開ける / `just preview` の URL が Discord に届き、iPhone で触れる / CI で `just verify-full` が通る |
-| 5 | 管制ダッシュボード（§6） | 2 つのプロジェクトで Claude Code を同時に動かすと、両方が「作業中」と出る / 片方に許可を求めさせると「入力待ち（許可）」になり、すぐ終わるコマンドを許可すると「作業中」に戻る。長いコマンドをすぐに許可すると、10 秒ほどで「作業中（許可済みと推定）」になる / 応答が終わると「待機」になる / Esc で中断すると 5 分以内に「作業中（応答なし 5 分）」になり、ツールの実行中でなければ 20 分以内に「待機（推定）」になる / kill したセッションが 1 分以内に「終了」になる（`claude -p` の終わりでは実行中の `async` の hook が kill されるので、`Stop` や `SessionEnd` が届かなくても、プロセスの確認で「終了」になればよい） / dev ホストを再起動した後に、古いセッションが残っていない / サブエージェントを起動すると数が増え、終わると減る / `claude -p` を 1 回だけ、OTel の console exporter も有効にして実行し、出力されたトークン量とダッシュボードの集計が一致し、そのプロジェクトに結びついている / 5 時間と 7 日の使用率が、statusline の入力と同じ値で出る / プロジェクトごとに、開いている Issue と PR、CI の状態、作業中の worktree、最後の verify の結果が出る / ダッシュボードを止めても Claude Code の動きと応答の速さが変わらない / 受け口のポートに tailnet の別の端末から届かない / iPhone から HTTPS で画面を開ける / 単体テストがある |
+| 3 | 検証のゲート（`just verify` と Stop hook） | わざとテストを壊すと Stop hook が block し、Claude が直して通る / **2 回目の失敗でも block される** / 壊したうえでコミットして止まろうとしても block される / verify が通った後に、同じファイルをもう一度壊しても block される / 5 回続けて失敗すると止まって Discord に通知が届く / `justfile` の無いリポジトリでは何もしない / verify を実行するたびに、記録（§3.2 の JSON Lines）に 1 行が足される |
+| 4 | 管制ダッシュボード（§6。エージェント、使用量、プロジェクト、verify の結果と履歴まで） | 2 つのプロジェクトで Claude Code を同時に動かすと、両方が「作業中」と出る / 片方に許可を求めさせると「入力待ち（許可）」になり、すぐ終わるコマンドを許可すると「作業中」に戻る。長いコマンドをすぐに許可すると、10 秒ほどで「作業中（許可済みと推定）」になる / 応答が終わると「待機」になる / Esc で中断すると 5 分以内に「作業中（応答なし 5 分）」になり、ツールの実行中でなければ 20 分以内に「待機（推定）」になる / kill したセッションが 1 分以内に「終了」になる（`claude -p` の終わりでは実行中の `async` の hook が kill されるので、`Stop` や `SessionEnd` が届かなくても、プロセスの確認で「終了」になればよい） / dev ホストを再起動した後に、古いセッションが残っていない / サブエージェントを起動すると数が増え、終わると減る / `claude -p` を 1 回だけ、OTel の console exporter も有効にして実行し、出力されたトークン量とダッシュボードの集計が一致し、そのプロジェクトに結びついている / 5 時間と 7 日の使用率が、statusline の入力と同じ値で出る / プロジェクトごとに、開いている Issue と PR、CI の状態、作業中の worktree、最後の verify の結果が出る / ダッシュボードを止めても Claude Code の動きと応答の速さが変わらない / 受け口のポートに tailnet の別の端末から届かない / iPhone から HTTPS で画面を開ける / 単体テストがある / verify を通したり壊したりすると、worktree の画面に結果と履歴が出る |
+| 5 | 証拠とプレビュー、Web の雛形（ダッシュボードの中に出す） | 雛形から作った Web アプリで `just evidence` を実行すると、ダッシュボードの worktree の画面に、デスクトップとモバイルのスクリーンショットと Playwright のレポートが出て、iPhone から開ける / コードを変えると、その証拠が「古い」と出る / `.evidence/` の外（`../`、`%2e%2e/`、絶対パス、外を指すシンボリックリンク）とリストに無いプロジェクトは配信されないことを単体テストで確かめる / 証拠のページは画面と別の origin で開き、証拠の中のスクリプトからダッシュボードの API を読めない / `~/work/` の案件は既定で証拠が配信されない / 画面の Playwright のテストがある / `just preview` の URL が Discord に届き、ダッシュボードにも出て、iPhone で触れる / CI で `just verify-full` が通る |
 
 ホスト側の準備（ufw で mosh のポートを開ける、tailnet の外から届かないことの確認）は home-infra で行う。Phase 1 の前提になる。
 
 ## 6. 管制ダッシュボード
 
-複数のプロジェクトを AI エージェントで並行に進めるとき、**全体の状況を 1 画面で見る**ためのもの。tmux のウィンドウを順に覗いて回らなくても、どこが進んでいて、どこが人を待っていて、トークンをどれだけ使っているかがわかるようにする。
+複数のプロジェクトを AI エージェントで並行に進めるとき、**全体の状況を 1 画面で見る**ためのもの。**検証の証拠（§3.2）もここで見る**。管理と検証を 1 つの画面にまとめ、「どこが終わったか」から「それが本当に動くか」まで、画面を移らずに確かめられるようにする。tmux のウィンドウを順に覗いて回らなくても、どこが進んでいて、どこが人を待っていて、トークンをどれだけ使っているかがわかるようにする。
 
 ### 6.1 見るもの
 
@@ -151,6 +151,7 @@ agent-devkit/
 | エージェント | 今あるセッションの一覧。プロジェクト、worktree（ブランチ）、状態（6.3）、最後のイベントからの経過時間、動いているサブエージェントの数。全体の「作業中」と「入力待ち」の数を一番上に出す |
 | 使用量 | プランの上限に対する使用率（5 時間と 7 日）、リセットまでの時間、値を取得した時刻。トークン量（input / output / キャッシュの読み書き）を、日・プロジェクト・モデル・メインかサブエージェントか、で集計する |
 | プロジェクト | 開いている Issue と PR、CI の状態、作業中の worktree、最後の `just verify` の結果と時刻、最近の commit |
+| 検証（worktree ごと） | verify の結果と履歴（連続失敗の回数を含む）、証拠（スクリーンショット、動画、Playwright のレポート、テスト結果、diff の要約、ML の指標とグラフ）、プレビューの URL。証拠の木のハッシュが今の作業ツリーと違えば「古い」と出す。PR があればそのリンク |
 
 v1 は**見るだけ**にする。画面から Claude に指示したり、許可を出したりはしない（ダッシュボードが乗っ取られたときの被害を小さくするため）。
 
@@ -162,9 +163,13 @@ v1 は**見るだけ**にする。画面から Claude に指示したり、許�
 |---|---|
 | セッションの状態 | Claude Code の **hook**（`hooks/dash-event`）。受けるイベントは 6.3 の表のとおり。送る項目は、共通の `session_id`、`cwd`、`hook_event_name`、`agent_id`、`agent_type`、`notification_type`（Notification のとき）と、hook のプロセスから親をたどって見つけた **claude の PID とその起動時刻**（PID の再利用に備える） |
 | トークン量 | Claude Code の **OpenTelemetry のメトリクス**。`claude_code.token.usage`（`type` = input / output / cacheRead / cacheCreation）と `claude_code.cost.usage`。属性の `model`、`query_source` と `agent.name` でメインとサブエージェントを分ける |
-| プランの使用率 | **statusline** の入力の `rate_limits.five_hour` / `seven_day`（`used_percentage`、`resets_at`）。statusline のスクリプトが、表示のついでに投げっぱなしで送る。値はアカウント全体のものなので、どのセッションから来ても、一番新しいものを使う。Pro / Max の契約で、最初の応答の後にだけ入り、窓ごとに無いこともある。無いときと、`resets_at` を過ぎたときは「不明」と出す。どのセッションも動いていないと更新されないので、取得した時刻を画面に出す |
+| プランの使用率 | **statusline** の入力の `rate_limits.five_hour` / `seven_day`（`used_percentage`、`resets_at`）。statusline のスクリプトが、表示のついでに投げっぱなしで送る。statusline は 1 つしか設定できないので、`install.sh` が `~/.claude/settings.json` の `statusLine` を agent-devkit のものに替えるとき、元のコマンドを `~/.config/agent-devkit/statusline-chain` に退避する。agent-devkit の statusline は、ダッシュボードへの送信を投げっぱなしで済ませてから、退避したコマンドに入力をそのまま渡し、その出力を表示する（取り合いにしない。送信を待たない）。今の `statusLine` がすでに agent-devkit のものなら退避しない（`install.sh` を何度実行しても変わらない）。連鎖先が agent-devkit の statusline 自身なら呼ばない。値はアカウント全体のものなので、どのセッションから来ても、一番新しいものを使う。Pro / Max の契約で、最初の応答の後にだけ入り、窓ごとに無いこともある。無いときと、`resets_at` を過ぎたときは「不明」と出す。どのセッションも動いていないと更新されないので、取得した時刻を画面に出す |
 | プロジェクト | ローカルの git（worktree、commit）と、GitHub の API（`gh`。Issue・PR・CI）。GitHub は数分おきにまとめて取る |
-| verify の結果 | Phase 3 の Stop hook が残す記録（§3.2） |
+| verify の結果と履歴 | Phase 3 の Stop hook が残す記録（§3.2 の JSON Lines） |
+| 証拠 | 各 worktree の `.evidence/<branch>/manifest.json`（§3.2） |
+| プレビューの URL | `just preview` が残す記録（§3.2 の 5） |
+| PR | GitHub の API（ブランチから PR を引く） |
+| 対象のプロジェクト | 明示したリスト（6.4） |
 
 **トークン量をプロジェクトに結びつける方法**: OTel のメトリクスには作業ディレクトリが付かない（公式に、workspace の属性はメトリクスに付けないとされている）。そこで、メトリクスに既定で付く `session.id` を、hook で受けた `session_id` → `cwd` の対応と突き合わせる。`/clear` や `/resume` で `session_id` が変わっても、新しい id の `SessionStart` が同じ `cwd` で来るので、それを使う。対応の取れない分は「不明」にまとめる。補助として `OTEL_METRICS_INCLUDE_REPOSITORY=true` で付くリポジトリ名も残す（worktree は区別できない）。
 
@@ -173,7 +178,7 @@ v1 は**見るだけ**にする。画面から Claude に指示したり、許�
 - 集計の仕方は既定の **delta** のまま受けて、足し合わせる。ダッシュボードが止まっている間に送られた分は失われる（画面に欠けた時間帯を出す）
 - 送る間隔は `OTEL_METRIC_EXPORT_INTERVAL=10000`（10 秒）。既定の 60 秒だと、kill や夜の電源オフで最後の最大 60 秒分が失われる
 - OTel のログ（`OTEL_LOGS_EXPORTER`）は使わない。プロンプトの中身を含みうるため。`OTEL_LOG_USER_PROMPTS` も有効にしない
-- これらは `~/.claude/settings.json` の `env` に置く（リポジトリの `.claude/settings.json` に書いた exporter の変数は無視される）。home-manager で生成するので、**秘密の値を入れない**（Nix store は誰でも読める）。受け口のトークンは `otelHeadersHelper` で `~/.secrets/` から読む
+- これらは `~/.claude/settings.json` の `env` に置く（リポジトリの `.claude/settings.json` に書いた exporter の変数は無視される）。`~/.claude/settings.json` は home-manager では生成せず、`install.sh` が既存の設定に足す（Claude Code 自身や他のツールも書き込むため。hook、statusline、`env` も同じ）。それでも**秘密の値は入れない**。受け口のトークンは `otelHeadersHelper` で `~/.secrets/` から読む
 
 **hook の設定**: `dash-event` は `"async": true` の command hook にし、Claude Code を待たせない。中では短いタイムアウトで送り、失敗しても何も出さずに 0 で終える。`PermissionRequest` は決定を返せる hook なので、**何も出力しない**（許可にも拒否にも影響させない）。`SessionEnd` の hook は持ち時間が短いので、送るだけにする。ダッシュボードが止まっていても、Claude Code の動きは変わらない。
 
@@ -202,12 +207,18 @@ v1 は**見るだけ**にする。画面から Claude に指示したり、許�
 - 受け口にはトークンを付ける（`~/.secrets/` に置く）。守れるのは、別の Unix ユーザー、コンテナ、tailnet からの書き込みまで。§2.1 のとおり、同じユーザーのプロセス（Claude 自身を含む）はトークンを読めるので、偽のイベントは防げない
 - home-manager の systemd ユーザー unit で常駐させる。夜の電源オフの後も、朝の起動で戻る
 - イベントの生の記録は 14 日で消す。日ごとに集計した数字は残す
+- **証拠は、画面とは別のポート（別の origin）から配信する**。Playwright の HTML レポートや trace は、プロジェクト側（Claude や依存パッケージ）が作ったもので信頼できない。画面と同じ origin で動くと、そのスクリプトがダッシュボードの API を読めてしまう。証拠のポートも `127.0.0.1` で待ち受け、`tailscale serve` で別の HTTPS のポートとして出す。画面からは、そのポートへのリンクで開く。証拠の応答には `X-Content-Type-Options: nosniff` を付け、ダッシュボードの API は CORS を許さない
+- 配信してよいのは、**明示したプロジェクトのリスト**（`~/.config/agent-devkit/projects.toml`。repo には入れない）にあるリポジトリと、その worktree の `.evidence/` の中だけにする。hook の `cwd` から自動で広げない（同じユーザーのプロセスは偽のイベントを送れるため）。パスは正規化してから確かめ、シンボリックリンクは実体のパスで判定する
+- 既知の制限: 証拠の origin は 1 つなので、あるプロジェクトの証拠の中のスクリプトから、別のプロジェクトの証拠は読める（ダッシュボードの API は読めない）
+- リストに無いプロジェクトのセッションも、エージェントと使用量の画面には出す（プロジェクト名は「その他」にまとめる）。証拠の配信、git と GitHub の情報の取得はしない
+- 仕事の案件（`~/work/`）は、リストに入れても**既定では証拠を配信しない**（`evidence = false`）。tailnet の全端末から見えるので、守秘の条件を確かめてから案件ごとに有効にする。Playwright の trace や動画には画面の中身がそのまま入るので、雛形の CLAUDE.md の「秘密を表示しない」を守る
+- **「古い」の判定**: 今の作業ツリーの木のハッシュを §3.2 と同じ方法（一時的な index に `git add -A` して `git write-tree`）で計算し、`manifest.json` の値と比べる。プロジェクトの object DB に書き込まないよう、`GIT_OBJECT_DIRECTORY` を一時ディレクトリにし、元の object DB は `GIT_ALTERNATE_OBJECT_DIRECTORIES` で読むだけにする。計算は worktree の画面を開いたときと、画面を開いている worktree について 1 分ごとに行う。毎回すべてのファイルを hash し直すので、HEAD と `git status --porcelain` の出力が前回と同じなら計算を省く
 
 ### 6.5 プライバシーとテスト
 
 - 保存するのは、プロジェクト名、ブランチ名、状態、トークン量など、表示に要るものだけ。**プロンプトの中身と、Notification の `message` は保存しない**。画面は tailnet の全端末から見える（home-infra で ACL を入れないと決めた）ので、見えて困るものを置かない
 - データは dev ホストの中だけに置き、git に入れない
-- テストには作り物のイベントと OTLP のデータを使う。状態の遷移（6.3 の表、中断、kill、再起動）、トークンの集計と突き合わせを単体テストで確かめる。画面は Phase 4 の仕組み（Playwright のスクリーンショット）で確かめる
+- テストには作り物のイベントと OTLP のデータを使う。状態の遷移（6.3 の表、中断、kill、再起動）、トークンの集計と突き合わせを単体テストで確かめる。画面のテスト（Playwright）は、Playwright の固定（§3.3）と証拠の仕組みができる Phase 5 で足し、自分の証拠を自分の画面に出す。証拠の配信の範囲（`../`、URL エンコードした `%2e%2e/`、絶対パス、`.evidence/` の中から外を指すシンボリックリンク、リストに無いプロジェクト）は単体テストで確かめる
 
 ## 7. 未決事項
 - [ ] 仕事の案件で Claude Code を使ってよいか（案件ごと）。守秘の条件があれば、別の Unix ユーザーに分ける
