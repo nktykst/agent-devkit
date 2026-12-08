@@ -13,7 +13,7 @@ PLUGIN=discord@claude-plugins-official
 STATE=${XDG_STATE_HOME:-$HOME/.local/state}/agent-devkit/chat
 # プラグインはこの専用ディレクトリだけで有効にする (user scope だと普段のセッションでもボットが接続するため)
 DIR=$STATE/workspace
-# Claude が触れてよい場所。空白区切り
+# 確認なしで読み書きできる場所 (境界ではない。Bash などを許可すれば外にも届く)。空白区切り
 ADD_DIRS=${AGENT_DEVKIT_CHAT_ADD_DIRS:-$HOME/src}
 TOKEN_DIR=$HOME/.claude/channels/discord
 TOKEN_FILE=$TOKEN_DIR/.env
@@ -41,7 +41,9 @@ has_history() {
 case "${1:-status}" in
   setup)
     mkdir -p "$DIR"
-    (cd "$DIR" && claude plugin install "$PLUGIN" --scope local)
+    # 2 回目 (トークンの入れ直しなど) は既に入っていて失敗することがあるので、止めずに進む
+    (cd "$DIR" && claude plugin install "$PLUGIN" --scope local) ||
+      echo "プラグインの導入が失敗しました (既に入っていれば問題ありません)" >&2
     if [[ ! -s $TOKEN_FILE ]]; then
       read -rsp "Discord のボットのトークン (表示されません): " token
       echo
@@ -50,7 +52,8 @@ case "${1:-status}" in
       (umask 077 && printf 'DISCORD_BOT_TOKEN=%s\n' "$token" >"$TOKEN_FILE")
       unset token
     fi
-    systemctl --user daemon-reload
+    # 起動の失敗が続いて止まっていても、やり直せるようにする
+    systemctl --user reset-failed agent-devkit-chat 2>/dev/null || true
     systemctl --user restart agent-devkit-chat
     echo "起動しました。最初の 1 回は agent-devkit-chat attach で中に入り、ディレクトリの信頼を承認してください"
     ;;
@@ -81,7 +84,7 @@ case "${1:-status}" in
       started=$(date +%s)
       claude --channels "plugin:$PLUGIN" "${cont[@]}" "${add[@]}"
       rc=$?
-      if (($(date +%s) - started < 60)); then
+      if (($(date +%s) - started < 300)); then
         fails=$((fails + 1))
       else
         fails=0

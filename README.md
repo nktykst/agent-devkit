@@ -54,11 +54,14 @@ Claude Code の Channels（research preview）の公式 Discord プラグイン�
    - 続けて `/discord:access policy allowlist` を実行し、自分以外からのメッセージを受け付けないようにする。
 
 **動き**
-- **起動と再起動:** systemd のユーザーサービス `agent-devkit-chat` が、専用の tmux サーバーの中で `claude --channels plugin:discord@claude-plugins-official` を動かす。claude が終わったら起動し直す。すぐ終わるのが続くときは、待ち時間を最大 30 分まで延ばす（journal に `agent-devkit-chat` として出る）。
+- **起動と再起動:** systemd のユーザーサービス `agent-devkit-chat` が、専用の tmux サーバーの中で `claude --channels plugin:discord@claude-plugins-official` を動かす。claude が終わったら起動し直す。5 分もたずに終わるのが続くときは、待ち時間を最大 30 分まで延ばす（journal に `agent-devkit-chat` として出る）。
 - **会話の続き:** 前の会話があれば `--continue` で続ける。
 - **ネットワーク:** 電源を入れた直後は、`discord.com` が引けるまで待ってから起動する。
 - **電源を入れたときの自動起動:** linger が要る（`loginctl enable-linger`）。linger が無いと、ログインするまで起動せず、ログアウトすると止まる。
-- **触れられる範囲:** Claude が触れられるのは、作業ディレクトリと `AGENT_DEVKIT_CHAT_ADD_DIRS`（既定は `~/src`、空白区切り）。仕事の repo は入れない。
+- **触れられる範囲:**
+  - Claude が確認なしで読み書きできるのは、作業ディレクトリと `AGENT_DEVKIT_CHAT_ADD_DIRS`（既定は `~/src`、空白区切り）。
+  - これは境界ではない。Bash などを Discord のボタンで許可すれば、その外（`~/work` や `~/.secrets`）にも届く。外のパスに触れる許可は、内容を見てから押す。
+  - 範囲を変えるときは、`systemctl --user edit agent-devkit-chat` で `[Service]` に `Environment=AGENT_DEVKIT_CHAT_ADD_DIRS=...` を足す。シェルで export しても、サービスには届かない。
 - **home-manager switch:** 動いている会話を切らない。新しい版は次に起動したときから使う。
 - **止める:** `systemctl --user stop agent-devkit-chat`、無効にするなら `disable`。
 
