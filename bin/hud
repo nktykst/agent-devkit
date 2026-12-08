@@ -173,7 +173,9 @@ cmd_open() {
   local path cand
   for cand in "$name" "$(basename "$(dirname "$dir")")_$name" "${name}_$(printf '%s' "$dir" | md5sum | cut -c1-6)"; do
     cand=${cand//[.:]/_}
-    path=$(tmux display-message -p -t "=$cand" '#{session_path}' 2>/dev/null) || { name=$cand; break; }
+    # display-message は、セッションが無くても 0 で終わる (今のセッションを返す) ので、先に有無を確かめる
+    if ! tmux has-session -t "=$cand" 2>/dev/null; then name=$cand; break; fi
+    path=$(tmux display-message -p -t "=$cand:" '#{session_path}' 2>/dev/null) || path=""
     if [[ $path == "$dir" ]]; then name=$cand; break; fi
     name=$cand
   done

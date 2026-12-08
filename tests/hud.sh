@@ -113,8 +113,15 @@ eq "サブエージェントは数える" 1 "$(jq '.subagents | length' "$S/s3.j
 # SessionEnd
 ev s2 SessionEnd
 eq "SessionEnd で一覧から外す" "" "$(view s2)"
+# 遅れて着いたイベントは、hook を始めた時刻が終わりの印より古い。印の時刻を先にずらしてまねる
+jq '.mono = 99999999' "$S/s2.json" >"$W/t" && mv "$W/t" "$S/s2.json"
 ev s2 Stop
 eq "SessionEnd の後に遅れて着いたイベントで作り直さない" ended "$(st s2)"
+ev s4 SessionStart
+ev s4 SessionEnd
+ev s4 SessionStart '{"source":"resume"}'
+ev s4 UserPromptSubmit
+eq "同じ session_id で再開したら、また一覧に出す" working "$(view s4)"
 jq '.at = 0' "$S/s2.json" >"$W/t" && mv "$W/t" "$S/s2.json"
 sh_ "$HERE/bin/hud" json >/dev/null
 eq "古い終わりの印は消す" no "$([[ -e $S/s2.json ]] && echo yes || echo no)"
@@ -133,6 +140,30 @@ eq "生きている間は一覧に出る" idle "$(view live)"
 kill "$claude_pid"; wait "$claude_pid" 2>/dev/null || true
 eq "プロセスが無ければ一覧から消す" "" "$(view live)"
 eq "ファイルも消す" no "$([[ -e $S/live.json ]] && echo yes || echo no)"
+
+# prefix f: セッションの名前 (専用の tmux サーバーで、tmux の外から使う)
+export TMUX_TMPDIR="$W/tmux"
+mkdir -p "$TMUX_TMPDIR" "$W/ws1/foo" "$W/ws2/foo"
+fzf_pick() { # fzf の代わりに、指定したパスを選ぶ
+  printf '#!/bin/sh\ncat >/dev/null\necho "%s"\n' "$1" >"$W/bin/fzf"
+  chmod +x "$W/bin/fzf"
+}
+open_() { PATH="$W/bin:$PATH" AGENT_DEVKIT_WORKSPACES="$W/ws1 $W/ws2" sh_ "$HERE/bin/hud" open </dev/null >/dev/null 2>&1 || true; }
+# open は tmux の外では attach しようとするので、tmux new-session -d だけ確かめられるよう attach を差し替える
+printf '#!/bin/sh\ncase "$1" in attach) exit 0;; esac\nexec %s "$@"\n' "$(command -v tmux)" >"$W/bin/tmux"
+chmod +x "$W/bin/tmux"
+if command -v tmux >/dev/null; then
+  tmux new-session -d -s keep
+  fzf_pick "$W/ws1/foo"; open_
+  fzf_pick "$W/ws1/foo"; open_
+  eq "同じフォルダを 2 回選んでもセッションは 1 つ" 1 "$(tmux ls -F '#S' | grep -c '^foo$')"
+  fzf_pick "$W/ws2/foo"; open_
+  eq "別の workspace の同じ名前は、workspace の名前を付ける" 1 "$(tmux ls -F '#S' | grep -c '^ws2_foo$')"
+  eq "セッションのパス" "$W/ws2/foo" "$(tmux display-message -p -t '=ws2_foo:' '#{session_path}')"
+  tmux kill-server
+fi
+rm -f "$W/bin/fzf" "$W/bin/tmux"
+unset TMUX_TMPDIR
 
 # tmux の status-right の 1 行
 rm -f "$S"/*.json

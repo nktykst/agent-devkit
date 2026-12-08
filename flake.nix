@@ -71,6 +71,8 @@
                 pkgs.gawk
                 pkgs.util-linux
                 pkgs.procps
+                pkgs.tmux
+                pkgs.fd
               ];
             }
             ''

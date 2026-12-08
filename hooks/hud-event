@@ -69,8 +69,12 @@ main() {
 
   local cur='{}'
   if [[ -s $file ]]; then cur=$(jq -c . "$file" 2>/dev/null) || cur='{}'; fi
-  # 終わったセッションに遅れて着いたイベント (async なので起きうる) では、何もしない
-  if [[ $(jq -r '.state // ""' <<<"$cur") == ended ]]; then return 0; fi
+  # 終わったセッションに遅れて着いたイベント (async なので起きうる) は捨てる。
+  # 終わった後に始まったイベント (--resume は同じ session_id を使う) は、新しく記録し直す
+  if [[ $(jq -r '.state // ""' <<<"$cur") == ended ]]; then
+    if jq -e --argjson m "$mono" '.mono >= $m' <<<"$cur" >/dev/null; then return 0; fi
+    cur='{}'
+  fi
 
   if [[ $state == ended ]]; then
     # ファイルは消さずに終わりの印を残す。hud が読むときに古い印を消す
