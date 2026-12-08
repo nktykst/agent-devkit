@@ -42,7 +42,7 @@ let
   '';
   agent-devkit-chat = pkgs.writeShellApplication {
     name = "agent-devkit-chat";
-    runtimeInputs = [ pkgs.tmux pkgs.bun pkgs.coreutils pkgs.gnused pkgs.getent pkgs.util-linux ];
+    runtimeInputs = [ pkgs.tmux pkgs.bun pkgs.coreutils pkgs.gnused pkgs.getent pkgs.util-linux pkgs.jq ];
     text = "export AGENT_DEVKIT_CHAT_TMUX_CONF=${agent-devkit-chat-tmux-conf}\n" + builtins.readFile ../bin/chat;
   };
 in
