@@ -37,7 +37,7 @@
       checks.${system} = {
         shellcheck = pkgs.runCommand "shellcheck" { } ''
           export LANG=C.UTF-8 LOCALE_ARCHIVE=${pkgs.glibcLocales}/lib/locale/locale-archive
-          ${pkgs.shellcheck}/bin/shellcheck -S warning ${./hooks/notify} ${./hooks/discord-send} ${./hooks/verify-gate} ${./install.sh}
+          ${pkgs.shellcheck}/bin/shellcheck -S warning ${./hooks/notify} ${./hooks/discord-send} ${./hooks/verify-gate} ${./bin/chat} ${./install.sh}
           touch $out
         '';
 

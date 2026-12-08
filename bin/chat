@@ -1,0 +1,65 @@
+# shellcheck shell=bash
+# Discord から話しかける Claude Code のセッション (Channels の公式 Discord プラグイン)。
+# 専用の tmux サーバーで動かし、systemd のユーザーサービスから起動する。
+# 使い方: agent-devkit-chat start | stop | attach | status
+#   run は tmux の中で使う内部用 (claude が終わったら起動し直す)
+
+SOCK=agent-devkit-chat
+SESSION=chat
+PLUGIN=plugin:discord@claude-plugins-official
+DIR=${AGENT_DEVKIT_CHAT_DIR:-$HOME/src}
+TOKEN_FILE=$HOME/.claude/channels/discord/.env
+# home-manager のラッパーが渡す
+CONF=${AGENT_DEVKIT_CHAT_TMUX_CONF:?}
+
+export LANG=${LANG:-C.UTF-8}
+# claude は公式のインストーラーが ~/.local/bin に入れる
+export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:$PATH"
+
+tm() { tmux -u -L "$SOCK" -f "$CONF" "$@"; }
+
+running() { tm has-session -t "$SESSION" 2>/dev/null; }
+
+case "${1:-status}" in
+  start)
+    if [[ ! -f $TOKEN_FILE ]]; then
+      echo "Discord のボットのトークンが未設定です ($TOKEN_FILE)。README の手順で設定してください" >&2
+      exit 1
+    fi
+    if [[ ! -d $DIR ]]; then
+      echo "作業ディレクトリがありません: $DIR" >&2
+      exit 1
+    fi
+    running && exit 0
+    tm new-session -d -s "$SESSION" -c "$DIR" "$(readlink -f "$0")" run
+    ;;
+  run)
+    set +e
+    cd "$DIR" || exit 1
+    while :; do
+      started=$(date +%s)
+      # 電源を切る前の会話から再開する。前の会話が無ければすぐ失敗するので、新しく始める
+      claude --channels "$PLUGIN" --continue
+      rc=$?
+      if ((rc != 0 && $(date +%s) - started < 15)); then
+        claude --channels "$PLUGIN"
+      fi
+      echo "claude が終了しました。10 秒後に起動し直します (止めるには agent-devkit-chat stop)"
+      sleep 10
+    done
+    ;;
+  stop)
+    tm kill-server 2>/dev/null || true
+    ;;
+  attach)
+    running || { echo "動いていません (agent-devkit-chat start)" >&2; exit 1; }
+    exec tmux -u -L "$SOCK" attach -t "$SESSION"
+    ;;
+  status)
+    if running; then echo "running ($DIR)"; else echo "stopped"; exit 3; fi
+    ;;
+  *)
+    echo "使い方: agent-devkit-chat start | stop | attach | status" >&2
+    exit 2
+    ;;
+esac

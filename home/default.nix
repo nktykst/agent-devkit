@@ -33,6 +33,18 @@ let
     runtimeInputs = [ pkgs.jq pkgs.coreutils pkgs.git pkgs.just agent-devkit-discord-send ];
     text = builtins.readFile ../hooks/verify-gate;
   };
+  # Discord から話しかける Claude Code (Channels)。resurrect / continuum を読まない専用の tmux 設定で動かす
+  agent-devkit-chat-tmux-conf = pkgs.writeText "agent-devkit-chat.tmux.conf" ''
+    set -g mouse on
+    set -g history-limit 50000
+    set -g default-terminal tmux-256color
+    set -sg escape-time 10
+  '';
+  agent-devkit-chat = pkgs.writeShellApplication {
+    name = "agent-devkit-chat";
+    runtimeInputs = [ pkgs.tmux pkgs.bun pkgs.coreutils ];
+    text = "export AGENT_DEVKIT_CHAT_TMUX_CONF=${agent-devkit-chat-tmux-conf}\n" + builtins.readFile ../bin/chat;
+  };
 in
 {
   home.stateVersion = "25.11";
@@ -47,6 +59,8 @@ in
     agent-devkit-notify
     agent-devkit-verify-gate
     agent-devkit-discord-send
+    agent-devkit-chat
+    bun
     neovim
     just
     lazygit
@@ -87,6 +101,22 @@ in
       set -g set-clipboard on
       set -ga terminal-overrides ",xterm-256color:RGB"
     '';
+  };
+
+  # ボットのトークンを設定したときだけ動き、電源を入れると自動で起動する
+  systemd.user.services.agent-devkit-chat = {
+    Unit = {
+      Description = "Claude Code session reachable from Discord (agent-devkit)";
+      ConditionPathExists = "%h/.claude/channels/discord/.env";
+    };
+    Service = {
+      Type = "forking";
+      ExecStart = "${agent-devkit-chat}/bin/agent-devkit-chat start";
+      ExecStop = "${agent-devkit-chat}/bin/agent-devkit-chat stop";
+      Restart = "on-failure";
+      RestartSec = 30;
+    };
+    Install.WantedBy = [ "default.target" ];
   };
 
   # .bashrc から読み込むもの (install.sh が 1 行だけ足す)
