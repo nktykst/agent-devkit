@@ -63,5 +63,31 @@ add_hook Notification "$bin/agent-devkit-notify" \
 add_hook Stop "$bin/agent-devkit-verify-gate" \
   "$(jq -n --arg c "$bin/agent-devkit-verify-gate" '{type: "command", command: $c, timeout: 700}')"
 
+# tmux の HUD とダッシュボードのための状態の記録 (設計書 §6.2、§6.3)。async なので Claude Code を待たせない
+hud_hook=$(jq -n --arg c "$bin/agent-devkit-hud-event" '{type: "command", command: $c, async: true, timeout: 5}')
+for ev in SessionStart UserPromptSubmit PreToolUse PostToolUse PostToolUseFailure PermissionRequest \
+  Notification Stop StopFailure SubagentStart SubagentStop SessionEnd; do
+  add_hook "$ev" "$bin/agent-devkit-hud-event" "$hud_hook"
+done
+
+# statusLine: 1 つしか置けないので、元のコマンドを退避して agent-devkit のものから続けて呼ぶ (§6.2)
+statusline="$bin/agent-devkit-statusline"
+chain="${XDG_CONFIG_HOME:-$HOME/.config}/agent-devkit/statusline-chain"
+current=$(jq -r '.statusLine.command // ""' "$settings")
+if [[ $current == "$statusline" ]]; then
+  echo "statusLine: 設定済み"
+else
+  mkdir -p "${chain%/*}"
+  if [[ -n $current ]]; then
+    printf '%s\n' "$current" >"$chain"
+    echo "statusLine: 元のコマンドを $chain に退避しました"
+  fi
+  if ! $backed_up; then cp "$settings" "$settings.bak-$(date +%Y%m%d%H%M%S)"; backed_up=true; fi
+  tmp=$(mktemp "$settings.XXXXXX")
+  jq --arg c "$statusline" '.statusLine = {type: "command", command: $c}' "$settings" >"$tmp"
+  cat "$tmp" >"$settings" && rm -f "$tmp"
+  echo "statusLine: 替えました"
+fi
+
 mkdir -p "$HOME/.secrets" && chmod 700 "$HOME/.secrets"
 [[ -r $HOME/.secrets/discord.env ]] || echo "メモ: 通知を使うには ~/.secrets/discord.env に DISCORD_WEBHOOK_URL=... を書く (chmod 600)"

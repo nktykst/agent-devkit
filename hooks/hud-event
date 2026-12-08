@@ -1,0 +1,115 @@
+# shellcheck shell=bash
+# Claude Code の hook (async): セッションの状態 (設計書 §6.3) をファイルに書く。
+# tmux の HUD (agent-devkit-hud) と、のちの管制ダッシュボードが読む。
+# 書くのは表示に要るものだけ。プロンプトの中身や Notification の message は保存しない。
+# 何があっても標準出力には何も出さず、0 で終える (PermissionRequest の決定に影響させない)。
+
+hud_dir() {
+  local base=${XDG_RUNTIME_DIR:-}
+  if [[ -z $base || ! -d $base ]]; then base=/tmp/agent-devkit-$(id -u); fi
+  printf '%s/agent-devkit/sessions' "$base"
+}
+
+# hook の親をたどって claude のプロセスを探す。PID と起動時刻 (再利用に備える) を返す
+find_claude() {
+  local p=$PPID i comm
+  for ((i = 0; i < 8; i++)); do
+    [[ $p =~ ^[0-9]+$ && $p -gt 1 ]] || break
+    comm=$(cat "/proc/$p/comm" 2>/dev/null) || break
+    if [[ $comm == claude* ]]; then
+      printf '%s %s' "$p" "$(awk '{print $22}' "/proc/$p/stat" 2>/dev/null)"
+      return 0
+    fi
+    p=$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null) || break
+  done
+  printf '0 0'
+}
+
+main() {
+  local mono payload sid event cwd ntype agent tool state dir file tmp project branch root pid start
+  # 最初に時刻を取る。async の hook は着く順が入れ替わるので、この時刻の順で並べる
+  mono=$(cut -d' ' -f1 /proc/uptime)
+  payload=$(cat)
+  # 区切りは \x1f (タブは空白類なので、空の項目が詰まってずれる)
+  IFS=$'\x1f' read -r sid event cwd ntype agent tool < <(
+    jq -r '[.session_id // "", .hook_event_name // "", .cwd // "", .notification_type // "", .agent_id // "", .tool_name // ""]
+      | map(tostring | gsub("[\u001f\n]"; " ")) | join("\u001f")' <<<"$payload"
+  ) || return 0
+  [[ $sid =~ ^[A-Za-z0-9_-]+$ ]] || return 0
+
+  case "$event" in
+    UserPromptSubmit | PreToolUse | PostToolUse | PostToolUseFailure) state=working ;;
+    PermissionRequest) state=permission ;;
+    Notification)
+      case "$ntype" in
+        permission_prompt | elicitation_dialog | elicitation_url_dialog) state=permission ;;
+        idle_prompt) state=idle ;;
+        *) return 0 ;;
+      esac
+      ;;
+    SessionStart | Stop | StopFailure) state=idle ;;
+    SubagentStart | SubagentStop) state="" ;;
+    SessionEnd) state=ended ;;
+    *) return 0 ;;
+  esac
+
+  dir=$(hud_dir)
+  mkdir -p "$dir" && chmod 700 "$dir" "${dir%/sessions}" 2>/dev/null
+  file=$dir/$sid.json
+
+  exec 9>"$dir/$sid.lock"
+  flock -w 2 9 || return 0
+
+  if [[ $state == ended ]]; then
+    rm -f "$file" "$dir/$sid.lock"
+    return 0
+  fi
+
+  local cur='{}'
+  if [[ -s $file ]]; then cur=$(jq -c . "$file" 2>/dev/null) || cur='{}'; fi
+
+  # プロジェクトとブランチは、記録が無いときと cwd が変わったとき、ツールの前後以外のイベントで取り直す
+  if [[ $(jq -r '.cwd // ""' <<<"$cur") != "$cwd" || ! $event =~ ^(Pre|Post)ToolUse ]]; then
+    root=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$cwd")
+    project=$(basename "$root")
+    branch=$(git -C "$cwd" branch --show-current 2>/dev/null || true)
+  else
+    project=$(jq -r '.project // ""' <<<"$cur")
+    branch=$(jq -r '.branch // ""' <<<"$cur")
+  fi
+  read -r pid start < <(find_claude)
+  # nounset でも落ちないよう、TMUX が無いときは空にしてから切り出す
+  local tmux_sock=${TMUX:-}
+  tmux_sock=${tmux_sock%%,*}
+
+  tmp=$(mktemp "$dir/.$sid.XXXXXX") || return 0
+  jq -c \
+    --arg sid "$sid" --arg event "$event" --arg state "$state" --arg cwd "$cwd" \
+    --arg project "$project" --arg branch "$branch" --arg agent "$agent" --arg tool "$tool" \
+    --argjson mono "$mono" --argjson at "$(date +%s)" \
+    --argjson pid "${pid:-0}" --arg start "${start:-0}" \
+    --arg pane "${TMUX_PANE:-}" --arg tmux "$tmux_sock" '
+    . as $cur
+    | ($cur.subagents // []) as $subs
+    | (if $event == "SubagentStart" and $agent != "" then ($subs + [$agent] | unique)
+       elif $event == "SubagentStop" then ($subs - [$agent])
+       else $subs end) as $subs
+    # 状態は、記録より新しいイベントのときだけ変える (サブエージェントの数はいつでも反映する)
+    | (($cur.mono // -1) <= $mono) as $newer
+    | $cur + {
+        session_id: $sid, cwd: $cwd, project: $project, branch: $branch,
+        subagents: $subs,
+        pid: (if $pid > 0 then $pid else ($cur.pid // 0) end),
+        pid_start: (if $pid > 0 then $start else ($cur.pid_start // "0") end),
+        tmux_pane: (if $pane != "" then $pane else ($cur.tmux_pane // "") end),
+        tmux_socket: (if $tmux != "" then $tmux else ($cur.tmux_socket // "") end)
+      }
+    | if $state != "" and $newer then
+        . + {state: $state, event: $event, tool: (if $tool != "" then $tool else null end), mono: $mono, at: $at}
+      else . end
+  ' <<<"$cur" >"$tmp" && mv -f "$tmp" "$file"
+  rm -f "$tmp"
+}
+
+main >/dev/null 2>&1 || true
+exit 0

@@ -37,7 +37,7 @@
       checks.${system} = {
         shellcheck = pkgs.runCommand "shellcheck" { } ''
           export LANG=C.UTF-8 LOCALE_ARCHIVE=${pkgs.glibcLocales}/lib/locale/locale-archive
-          ${pkgs.shellcheck}/bin/shellcheck -S warning ${./hooks/notify} ${./hooks/discord-send} ${./hooks/verify-gate} ${./bin/chat} ${./install.sh}
+          ${pkgs.shellcheck}/bin/shellcheck -S warning ${./hooks/notify} ${./hooks/discord-send} ${./hooks/verify-gate} ${./hooks/hud-event} ${./bin/chat} ${./bin/hud} ${./bin/statusline} ${./install.sh}
           touch $out
         '';
 
@@ -56,6 +56,26 @@
             ''
               cp -r ${./hooks} hooks && cp -r ${./tests} tests
               bash tests/verify-gate.sh
+              touch $out
+            '';
+
+        hud =
+          pkgs.runCommand "hud-test"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.git
+                pkgs.jq
+                pkgs.coreutils
+                pkgs.gnugrep
+                pkgs.gawk
+                pkgs.util-linux
+                pkgs.procps
+              ];
+            }
+            ''
+              cp -r ${./hooks} hooks && cp -r ${./bin} bin && cp -r ${./tests} tests
+              bash tests/hud.sh
               touch $out
             '';
       };
