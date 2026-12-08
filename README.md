@@ -28,3 +28,44 @@ mosh -p 60000:60010 --server='~/.nix-profile/bin/mosh-server-devkit' <dev ホス
 ```
 
 UDP 60000–60010 は、dev ホスト側で tailnet からだけ許可しておく（[home-infra](https://github.com/nktykst/home-infra) の `host/devkit-root.sh`）。Mac には `brew install mosh`。
+
+mosh を使わない場合は `ssh -t <dev ホスト> tmux new -A -s main`。tmux の中で動かしているので、切れても入り直せば続きから使える。
+
+## スマホの Discord から話しかける
+
+Claude Code の Channels（research preview）の公式 Discord プラグインを使い、dev ホストの Claude Code に Discord の DM で話しかける。進み具合を聞いたり、次の作業を言葉で頼んだりするためのもので、コマンドは PC から打つ。dev ホストから Discord へ外向きにつなぐだけなので、ポートは開けない。
+
+1. **ボットを作る**（[Discord Developer Portal](https://discord.com/developers/applications)）
+   - **アプリとトークン:** New Application を作り、Bot の画面で Reset Token を押してトークンを控える。
+   - **Public Bot をオフにする:** 既定ではオンで、他人も自分のサーバーにボットを入れられる。
+   - **Message Content Intent をオンにする:** Privileged Gateway Intents の中にある。
+   - **権限を選ぶ:** OAuth2 → URL Generator で `bot` を選び、権限は View Channels、Send Messages、Send Messages in Threads、Read Message History、Attach Files、Add Reactions にする。
+   - **サーバーに入れる:** 生成された URL を開き、自分だけのサーバーにボットを入れる。DM を送るには、ボットとサーバーを共有している必要がある。
+2. **dev ホストで `agent-devkit-chat setup`**
+   - プラグインを入れ、トークンを聞いて `~/.claude/channels/discord/.env`（600）に保存し、サービスを起動する。
+   - プラグインは専用の作業ディレクトリ（`~/.local/state/agent-devkit/chat/workspace`）だけで有効にする。user scope で入れると、普段のセッションでも毎回ボットが Discord に接続してしまう。
+   - トークンは秘密情報なので、チャットや repo に貼らない。
+3. **最初の 1 回だけ:** `agent-devkit-chat attach` で中に入り、ディレクトリの信頼を承認する。
+   - 抜けるときは `Ctrl-b d`。
+   - tmux の中から入ったときは `Ctrl-b Ctrl-b d`。`Ctrl-b d` だと外側の tmux が抜けてしまう。
+4. **ペアリング**
+   - スマホからボットに DM を送ると、コードが返ってくる。
+   - `agent-devkit-chat attach` で中に入り、`/discord:access pair <コード>` を実行する。
+   - 続けて `/discord:access policy allowlist` を実行し、自分以外からのメッセージを受け付けないようにする。
+
+**動き**
+- **起動と再起動:** systemd のユーザーサービス `agent-devkit-chat` が、専用の tmux サーバーの中で `claude --channels plugin:discord@claude-plugins-official` を動かす。claude が終わったら起動し直す。5 分もたずに終わるのが続くときは、待ち時間を最大 30 分まで延ばす（journal に `agent-devkit-chat` として出る）。
+- **会話の続き:** 前の会話があれば `--continue` で続ける。
+- **ネットワーク:** 電源を入れた直後は、`discord.com` が引けるまで待ってから起動する。
+- **電源を入れたときの自動起動:** linger が要る（`loginctl enable-linger`）。linger が無いと、ログインするまで起動せず、ログアウトすると止まる。
+- **触れられる範囲:**
+  - Claude が確認なしで読み書きできるのは、作業ディレクトリと `AGENT_DEVKIT_CHAT_ADD_DIRS`（既定は `~/src`、空白区切り）。
+  - これは境界ではない。Bash などを Discord のボタンで許可すれば、その外（`~/work` や `~/.secrets`）にも届く。外のパスに触れる許可は、内容を見てから押す。
+  - 範囲を変えるときは、`systemctl --user edit agent-devkit-chat` で `[Service]` に `Environment=AGENT_DEVKIT_CHAT_ADD_DIRS=...` を足す。シェルで export しても、サービスには届かない。
+- **home-manager switch:** 動いている会話を切らない。新しい版は次に起動したときから使う。
+- **止める:** `systemctl --user stop agent-devkit-chat`、無効にするなら `disable`。
+
+**注意**
+- **許可を出せる人:** Bash やファイルの編集の許可は、Discord のボタンで返せる。allowlist に入れた人は誰でも許可を出せるので、自分以外を入れない。
+- **ボットのトークン:** トークンが漏れると、ボットになりすまされる。漏れたら Developer Portal で Reset Token を押し、`.env` を消して `agent-devkit-chat setup` をやり直す。
+- **会話の扱い:** 会話と Claude の返事（コードの断片を含む）は Discord を通る。仕事の機密は触れられる範囲に入れない。
