@@ -75,8 +75,19 @@ case "${1:-status}" in
     # attach 中の Ctrl-C でループごと終わらないようにする (無視ではなく空の処理にするので、claude には既定の扱いで届く)
     trap 'true' INT
     cd "$DIR" || exit 1
-    add=()
-    for d in $ADD_DIRS; do [[ -d $d ]] && add+=(--add-dir "$d"); done
+    # Claude が確認なしで読み書きできる場所。--add-dir は起動のたびに確認が出て止まるので、
+    # 作業ディレクトリの設定に書く (フォルダの信頼に含まれ、そのあとは聞かれない)
+    dirs=()
+    for d in $ADD_DIRS; do [[ -d $d ]] && dirs+=("$d"); done
+    settings=$DIR/.claude/settings.local.json
+    mkdir -p "${settings%/*}"
+    [[ -s $settings ]] || echo '{}' >"$settings"
+    tmp=$(mktemp "$settings.XXXXXX")
+    if jq --args '.permissions.additionalDirectories = $ARGS.positional' "${dirs[@]}" <"$settings" >"$tmp"; then
+      mv -f "$tmp" "$settings"
+    else
+      rm -f "$tmp"
+    fi
     fails=0
     while :; do
       # 電源を入れた直後はネットワークがまだ無いことがある。
@@ -85,7 +96,7 @@ case "${1:-status}" in
       cont=()
       has_history && cont=(--continue)
       started=$(date +%s)
-      claude --channels "plugin:$PLUGIN" "${cont[@]}" "${add[@]}"
+      claude --channels "plugin:$PLUGIN" "${cont[@]}"
       rc=$?
       if (($(date +%s) - started < 300)); then
         fails=$((fails + 1))

@@ -59,7 +59,7 @@ Claude Code の Channels（research preview）の公式 Discord プラグイン�
 - **ネットワーク:** 電源を入れた直後は、`discord.com` が引けるまで待ってから起動する。
 - **電源を入れたときの自動起動:** linger が要る（`loginctl enable-linger`）。linger が無いと、ログインするまで起動せず、ログアウトすると止まる。
 - **触れられる範囲:**
-  - Claude が確認なしで読み書きできるのは、作業ディレクトリと `AGENT_DEVKIT_CHAT_ADD_DIRS`（既定は `~/src`、空白区切り）。
+  - Claude が確認なしで読み書きできるのは、作業ディレクトリと `AGENT_DEVKIT_CHAT_ADD_DIRS`（既定は `~/src`、空白区切り）。起動のたびに、作業ディレクトリの `.claude/settings.local.json` の `permissions.additionalDirectories` に書く（`--add-dir` だと、起動のたびに確認が出て止まるため）。
   - これは境界ではない。Bash などを Discord のボタンで許可すれば、その外（`~/work` や `~/.secrets`）にも届く。外のパスに触れる許可は、内容を見てから押す。
   - 範囲を変えるときは、`systemctl --user edit agent-devkit-chat` で `[Service]` に `Environment=AGENT_DEVKIT_CHAT_ADD_DIRS=...` を足す。シェルで export しても、サービスには届かない。
 - **home-manager switch:** 動いている会話を切らない。新しい版は次に起動したときから使う。
