@@ -103,9 +103,21 @@ ev s2 Notification '{"notification_type":"permission_prompt"}'
 age s2 15
 eq "permission_prompt が来ていれば許可待ちのまま" permission "$(view s2)"
 
+# サブエージェントのツールのイベント
+ev s3 Stop
+ev s3 SubagentStart '{"agent_id":"bg"}'
+ev s3 PreToolUse '{"agent_id":"bg","tool_name":"Bash"}'
+eq "サブエージェントのツールでは親の状態を変えない" idle "$(st s3)"
+eq "サブエージェントは数える" 1 "$(jq '.subagents | length' "$S/s3.json")"
+
 # SessionEnd
 ev s2 SessionEnd
-eq "SessionEnd で消す" no "$([[ -e $S/s2.json ]] && echo yes || echo no)"
+eq "SessionEnd で一覧から外す" "" "$(view s2)"
+ev s2 Stop
+eq "SessionEnd の後に遅れて着いたイベントで作り直さない" ended "$(st s2)"
+jq '.at = 0' "$S/s2.json" >"$W/t" && mv "$W/t" "$S/s2.json"
+sh_ "$HERE/bin/hud" json >/dev/null
+eq "古い終わりの印は消す" no "$([[ -e $S/s2.json ]] && echo yes || echo no)"
 
 # 不正な session_id
 ev '../x' SessionStart
@@ -147,6 +159,13 @@ eq "90% 以上は赤" 1 "$(grep -c 'fg=red\]7d 91%' <<<"$line")"
 mkdir -p "$XDG_CONFIG_HOME/agent-devkit"
 echo 'cat >/dev/null; echo other' >"$XDG_CONFIG_HOME/agent-devkit/statusline-chain"
 eq "元の statusLine の出力を後ろに付ける" "[M] proj (feat) | ctx 12% | 5h 42% | other" "$(sh_ "$HERE/bin/statusline" <<<"$input")"
+base="[M] proj (feat) | ctx 12% | 5h 42%"
+echo 'cat >/dev/null; echo other; exit 1' >"$XDG_CONFIG_HOME/agent-devkit/statusline-chain"
+eq "連鎖先が失敗しても自分の 1 行と出力は出す" "$base | other" "$(sh_ "$HERE/bin/statusline" <<<"$input")"
+echo 'seq 100000' >"$XDG_CONFIG_HOME/agent-devkit/statusline-chain"
+eq "連鎖先の出力が長くても 3 行までで、自分の 1 行は出す" 1 "$(sh_ "$HERE/bin/statusline" <<<"$input" | grep -cFx "$base | 1")"
+echo '[[ 1 == 1 ]] && { cat >/dev/null; echo bashism; }' >"$XDG_CONFIG_HOME/agent-devkit/statusline-chain"
+eq "連鎖先は bash で動かす" "$base | bashism" "$(sh_ "$HERE/bin/statusline" <<<"$input")"
 echo 'agent-devkit-statusline' >"$XDG_CONFIG_HOME/agent-devkit/statusline-chain"
 eq "連鎖先が自分自身なら呼ばない" "[M] proj (feat) | ctx 12% | 5h 42%" "$(sh_ "$HERE/bin/statusline" <<<"$input")"
 eq "rate_limits が無くても動く" "[M] proj (feat)" "$(jq 'del(.rate_limits, .context_window)' <<<"$input" | sh_ "$HERE/bin/statusline")"

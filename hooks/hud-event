@@ -38,7 +38,12 @@ main() {
   [[ $sid =~ ^[A-Za-z0-9_-]+$ ]] || return 0
 
   case "$event" in
-    UserPromptSubmit | PreToolUse | PostToolUse | PostToolUseFailure) state=working ;;
+    UserPromptSubmit) state=working ;;
+    PreToolUse | PostToolUse | PostToolUseFailure)
+      # サブエージェントのツールには agent_id が付く。親が待機でも、そちらでは状態を変えない (§6.3)
+      if [[ -n $agent ]]; then return 0; fi
+      state=working
+      ;;
     PermissionRequest) state=permission ;;
     Notification)
       case "$ntype" in
@@ -55,18 +60,26 @@ main() {
 
   dir=$(hud_dir)
   mkdir -p "$dir" && chmod 700 "$dir" "${dir%/sessions}" 2>/dev/null
+  # 共有の /tmp に落ちたときに、他人が先に作ったディレクトリへは書かない
+  [[ -O $dir ]] || return 0
   file=$dir/$sid.json
 
   exec 9>"$dir/$sid.lock"
   flock -w 2 9 || return 0
 
-  if [[ $state == ended ]]; then
-    rm -f "$file" "$dir/$sid.lock"
-    return 0
-  fi
-
   local cur='{}'
   if [[ -s $file ]]; then cur=$(jq -c . "$file" 2>/dev/null) || cur='{}'; fi
+  # 終わったセッションに遅れて着いたイベント (async なので起きうる) では、何もしない
+  if [[ $(jq -r '.state // ""' <<<"$cur") == ended ]]; then return 0; fi
+
+  if [[ $state == ended ]]; then
+    # ファイルは消さずに終わりの印を残す。hud が読むときに古い印を消す
+    tmp=$(mktemp "$dir/.$sid.XXXXXX") || return 0
+    jq -nc --arg sid "$sid" --argjson mono "$mono" --argjson at "$(date +%s)" \
+      '{session_id: $sid, state: "ended", mono: $mono, at: $at}' >"$tmp" && mv -f "$tmp" "$file"
+    rm -f "$tmp"
+    return 0
+  fi
 
   # プロジェクトとブランチは、記録が無いときと cwd が変わったとき、ツールの前後以外のイベントで取り直す
   if [[ $(jq -r '.cwd // ""' <<<"$cur") != "$cwd" || ! $event =~ ^(Pre|Post)ToolUse ]]; then

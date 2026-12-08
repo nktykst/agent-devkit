@@ -31,6 +31,11 @@ collect() {
           continue
         fi
       fi
+      if [[ $(jq -r '.state // ""' "$f" 2>/dev/null) == ended ]]; then
+        # 終わりの印は 1 時間で消す (遅れて着くイベントを捨てるためのもの)
+        if (($(date +%s) - $(jq -r '.at // 0' "$f") > 3600)); then rm -f "$f" "${f%.json}.lock"; fi
+        continue
+      fi
       jq -c . "$f" 2>/dev/null
     done
   } | jq -s -c --argjson mono "$mono" --argjson now "$now" '
@@ -163,6 +168,15 @@ cmd_open() {
     if [[ $dir == "$w" ]]; then rel=$(basename "$w"); break; fi
   done
   name=${rel//[.:]/_}
+  # 同じ名前のセッションが別のディレクトリのものなら (~/src/foo と ~/work/foo、foo.bar と foo_bar など)、
+  # workspace の名前を前に付け、それでもぶつかればパスのハッシュを付ける
+  local path cand
+  for cand in "$name" "$(basename "$(dirname "$dir")")_$name" "${name}_$(printf '%s' "$dir" | md5sum | cut -c1-6)"; do
+    cand=${cand//[.:]/_}
+    path=$(tmux display-message -p -t "=$cand" '#{session_path}' 2>/dev/null) || { name=$cand; break; }
+    if [[ $path == "$dir" ]]; then name=$cand; break; fi
+    name=$cand
+  done
 
   if ! tmux has-session -t "=$name" 2>/dev/null; then
     tmux new-session -d -s "$name" -c "$dir"

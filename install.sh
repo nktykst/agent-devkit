@@ -74,17 +74,17 @@ done
 statusline="$bin/agent-devkit-statusline"
 chain="${XDG_CONFIG_HOME:-$HOME/.config}/agent-devkit/statusline-chain"
 current=$(jq -r '.statusLine.command // ""' "$settings")
-if [[ $current == "$statusline" ]]; then
+if [[ $current == *agent-devkit-statusline* ]]; then
   echo "statusLine: 設定済み"
 else
   mkdir -p "${chain%/*}"
-  if [[ -n $current ]]; then
+  if [[ -n $current ]]; then  # 上の条件で、agent-devkit 自身は退避しない
     printf '%s\n' "$current" >"$chain"
     echo "statusLine: 元のコマンドを $chain に退避しました"
   fi
   if ! $backed_up; then cp "$settings" "$settings.bak-$(date +%Y%m%d%H%M%S)"; backed_up=true; fi
   tmp=$(mktemp "$settings.XXXXXX")
-  jq --arg c "$statusline" '.statusLine = {type: "command", command: $c}' "$settings" >"$tmp"
+  jq --arg c "$statusline" '.statusLine = ((.statusLine // {}) + {type: "command", command: $c})' "$settings" >"$tmp"
   cat "$tmp" >"$settings" && rm -f "$tmp"
   echo "statusLine: 替えました"
 fi
