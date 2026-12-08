@@ -1,14 +1,22 @@
 # shellcheck shell=bash
 # Discord から話しかける Claude Code のセッション (Channels の公式 Discord プラグイン)。
 # 専用の tmux サーバーで動かし、systemd のユーザーサービスから起動する。
-# 使い方: agent-devkit-chat start | stop | attach | status
-#   run は tmux の中で使う内部用 (claude が終わったら起動し直す)
+# 使い方:
+#   agent-devkit-chat setup    最初の 1 回。プラグインを入れ、トークンを保存し、サービスを起動する
+#   agent-devkit-chat attach   中に入る (入れ子の tmux から抜けるときは Ctrl-b Ctrl-b d)
+#   agent-devkit-chat status
+#   start / stop / run は systemd と tmux から使う内部用
 
 SOCK=agent-devkit-chat
 SESSION=chat
-PLUGIN=plugin:discord@claude-plugins-official
-DIR=${AGENT_DEVKIT_CHAT_DIR:-$HOME/src}
-TOKEN_FILE=$HOME/.claude/channels/discord/.env
+PLUGIN=discord@claude-plugins-official
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/agent-devkit/chat
+# プラグインはこの専用ディレクトリだけで有効にする (user scope だと普段のセッションでもボットが接続するため)
+DIR=$STATE/workspace
+# Claude が触れてよい場所。空白区切り
+ADD_DIRS=${AGENT_DEVKIT_CHAT_ADD_DIRS:-$HOME/src}
+TOKEN_DIR=$HOME/.claude/channels/discord
+TOKEN_FILE=$TOKEN_DIR/.env
 # home-manager のラッパーが渡す
 CONF=${AGENT_DEVKIT_CHAT_TMUX_CONF:?}
 
@@ -17,49 +25,86 @@ export LANG=${LANG:-C.UTF-8}
 export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:$PATH"
 
 tm() { tmux -u -L "$SOCK" -f "$CONF" "$@"; }
-
 running() { tm has-session -t "$SESSION" 2>/dev/null; }
+log() { echo "$*"; logger -t agent-devkit-chat -- "$*" 2>/dev/null || true; }
+
+# DIR で前に会話したことがあるか (Claude Code はパスの英数字以外を - にしたディレクトリに記録を置く)
+has_history() {
+  local enc f
+  enc=$(printf '%s' "$DIR" | sed 's/[^A-Za-z0-9]/-/g')
+  for f in "$HOME/.claude/projects/$enc"/*.jsonl; do
+    [[ -e $f ]] && return 0
+  done
+  return 1
+}
 
 case "${1:-status}" in
+  setup)
+    mkdir -p "$DIR"
+    (cd "$DIR" && claude plugin install "$PLUGIN" --scope local)
+    if [[ ! -s $TOKEN_FILE ]]; then
+      read -rsp "Discord のボットのトークン (表示されません): " token
+      echo
+      [[ -n $token ]] || { echo "空なので中止しました" >&2; exit 1; }
+      mkdir -p "$TOKEN_DIR" && chmod 700 "$TOKEN_DIR"
+      (umask 077 && printf 'DISCORD_BOT_TOKEN=%s\n' "$token" >"$TOKEN_FILE")
+      unset token
+    fi
+    systemctl --user daemon-reload
+    systemctl --user restart agent-devkit-chat
+    echo "起動しました。最初の 1 回は agent-devkit-chat attach で中に入り、ディレクトリの信頼を承認してください"
+    ;;
   start)
-    if [[ ! -f $TOKEN_FILE ]]; then
-      echo "Discord のボットのトークンが未設定です ($TOKEN_FILE)。README の手順で設定してください" >&2
+    if [[ -z ${AGENT_DEVKIT_CHAT_UNIT:-} ]]; then
+      echo "systemctl --user start agent-devkit-chat を使ってください" >&2
       exit 1
     fi
-    if [[ ! -d $DIR ]]; then
-      echo "作業ディレクトリがありません: $DIR" >&2
-      exit 1
-    fi
+    [[ -s $TOKEN_FILE ]] || { echo "トークンが未設定です (agent-devkit-chat setup)" >&2; exit 1; }
+    mkdir -p "$DIR"
     running && exit 0
     tm new-session -d -s "$SESSION" -c "$DIR" "$(readlink -f "$0")" run
     ;;
   run)
     set +e
+    # attach 中の Ctrl-C でループごと終わらないようにする (無視ではなく空の処理にするので、claude には既定の扱いで届く)
+    trap 'true' INT
     cd "$DIR" || exit 1
+    add=()
+    for d in $ADD_DIRS; do [[ -d $d ]] && add+=(--add-dir "$d"); done
+    fails=0
     while :; do
+      # 電源を入れた直後はネットワークがまだ無いことがある。
+      # プラグインは起動時に Discord に接続できないと終了し、claude だけが残るので、先に待つ
+      until getent hosts discord.com >/dev/null; do sleep 5; done
+      cont=()
+      has_history && cont=(--continue)
       started=$(date +%s)
-      # 電源を切る前の会話から再開する。前の会話が無ければすぐ失敗するので、新しく始める
-      claude --channels "$PLUGIN" --continue
+      claude --channels "plugin:$PLUGIN" "${cont[@]}" "${add[@]}"
       rc=$?
-      if ((rc != 0 && $(date +%s) - started < 15)); then
-        claude --channels "$PLUGIN"
+      if (($(date +%s) - started < 60)); then
+        fails=$((fails + 1))
+      else
+        fails=0
       fi
-      echo "claude が終了しました。10 秒後に起動し直します (止めるには agent-devkit-chat stop)"
-      sleep 10
+      # すぐ終わるのが続くときは待ち時間を延ばす (Discord への接続の回数を抑える。最大 30 分)
+      wait_s=$((10 * (1 << (fails < 8 ? fails : 8))))
+      ((wait_s > 1800)) && wait_s=1800
+      log "claude が終了しました (exit $rc, 連続 $fails 回)。$wait_s 秒後に起動し直します (止めるには systemctl --user stop agent-devkit-chat)"
+      sleep "$wait_s"
     done
     ;;
   stop)
     tm kill-server 2>/dev/null || true
     ;;
   attach)
-    running || { echo "動いていません (agent-devkit-chat start)" >&2; exit 1; }
+    running || { echo "動いていません (systemctl --user start agent-devkit-chat)" >&2; exit 1; }
     exec tmux -u -L "$SOCK" attach -t "$SESSION"
     ;;
   status)
     if running; then echo "running ($DIR)"; else echo "stopped"; exit 3; fi
     ;;
   *)
-    echo "使い方: agent-devkit-chat start | stop | attach | status" >&2
+    echo "使い方: agent-devkit-chat setup | attach | status" >&2
     exit 2
     ;;
 esac

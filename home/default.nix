@@ -42,7 +42,7 @@ let
   '';
   agent-devkit-chat = pkgs.writeShellApplication {
     name = "agent-devkit-chat";
-    runtimeInputs = [ pkgs.tmux pkgs.bun pkgs.coreutils ];
+    runtimeInputs = [ pkgs.tmux pkgs.bun pkgs.coreutils pkgs.gnused pkgs.getent pkgs.util-linux ];
     text = "export AGENT_DEVKIT_CHAT_TMUX_CONF=${agent-devkit-chat-tmux-conf}\n" + builtins.readFile ../bin/chat;
   };
 in
@@ -108,12 +108,20 @@ in
     Unit = {
       Description = "Claude Code session reachable from Discord (agent-devkit)";
       ConditionPathExists = "%h/.claude/channels/discord/.env";
+      # home-manager switch で作業中の会話を切らない。新しい版は次に起動したときから使う
+      X-SwitchMethod = "keep-old";
+      # 起動に失敗し続けるときは 10 分に 5 回で止める
+      StartLimitIntervalSec = 600;
+      StartLimitBurst = 5;
     };
     Service = {
       Type = "forking";
+      # start はこのユニットからだけ受け付ける (手で起動すると systemd の管理の外になるため)
+      Environment = "AGENT_DEVKIT_CHAT_UNIT=1";
       ExecStart = "${agent-devkit-chat}/bin/agent-devkit-chat start";
       ExecStop = "${agent-devkit-chat}/bin/agent-devkit-chat stop";
-      Restart = "on-failure";
+      # 中のループが Ctrl-b x などで終わっても戻す
+      Restart = "always";
       RestartSec = 30;
     };
     Install.WantedBy = [ "default.target" ];
