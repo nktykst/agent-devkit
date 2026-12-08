@@ -31,6 +31,17 @@ UDP 60000–60010 は、dev ホスト側で tailnet からだけ許可してお�
 
 mosh を使わない場合は `ssh -t <dev ホスト> tmux new -A -s main`。tmux の中で動かしているので、切れても入り直せば続きから使える。
 
+## tmux の HUD
+
+tmux の下の帯に、Claude Code のエージェントの数（作業中、許可待ち、待機）と、プランの使用率（5 時間 / 7 日）、リセットまでの時間が出る。
+
+| キー | 動き |
+|---|---|
+| `prefix f` | `~/src` と `~/work` の中のフォルダを選び、その tmux セッションへ移る（無ければ作る） |
+| `prefix a` | エージェントの一覧から選び、その Claude の画面へ移る |
+
+`install.sh` が Claude Code の hook と statusLine を足す。元の statusLine は `~/.config/agent-devkit/statusline-chain` に退避し、続けて呼ぶ。使用率は、どれかのセッションが応答したときに更新される。workspace は `AGENT_DEVKIT_WORKSPACES`（空白区切り）で変えられる。
+
 ## スマホの Discord から話しかける
 
 Claude Code の Channels（research preview）の公式 Discord プラグインを使い、dev ホストの Claude Code に Discord の DM で話しかける。進み具合を聞いたり、次の作業を言葉で頼んだりするためのもので、コマンドは PC から打つ。dev ホストから Discord へ外向きにつなぐだけなので、ポートは開けない。

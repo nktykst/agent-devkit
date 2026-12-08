@@ -1,0 +1,202 @@
+# shellcheck shell=bash
+# tmux の HUD。hud-event の hook と statusline が書いたファイルを読んで表示する (設計書 §6.6)。
+# 使い方:
+#   agent-devkit-hud status   tmux の status-right に出す 1 行
+#   agent-devkit-hud agents   エージェントの一覧から選び、その pane へ移る (tmux の popup から使う)
+#   agent-devkit-hud open     workspace の中のフォルダを選び、tmux のセッションを作るか切り替える
+#   agent-devkit-hud json     集めた状態を JSON で出す (確認用)
+
+# 空白区切り。無いものは飛ばす
+WORKSPACES=${AGENT_DEVKIT_WORKSPACES:-$HOME/src $HOME/work}
+
+runtime_base() {
+  local base=${XDG_RUNTIME_DIR:-}
+  if [[ -z $base || ! -d $base ]]; then base=/tmp/agent-devkit-$(id -u); fi
+  printf '%s/agent-devkit' "$base"
+}
+
+# 生きているセッションを集め、表示用の状態 (view) を付ける。プロセスが無いものは消す
+collect() {
+  local dir f pid start mono now
+  dir=$(runtime_base)/sessions
+  mono=$(cut -d' ' -f1 /proc/uptime)
+  now=$(date +%s)
+  {
+    for f in "$dir"/*.json; do
+      [[ -e $f ]] || continue
+      read -r pid start < <(jq -r '"\(.pid // 0) \(.pid_start // 0)"' "$f" 2>/dev/null) || continue
+      if [[ $pid =~ ^[0-9]+$ && $pid -gt 0 ]]; then
+        if [[ $(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null) != "$start" ]]; then
+          rm -f "$f" "${f%.json}.lock"
+          continue
+        fi
+      fi
+      if [[ $(jq -r '.state // ""' "$f" 2>/dev/null) == ended ]]; then
+        # 終わりの印は 1 時間で消す (遅れて着くイベントを捨てるためのもの)
+        if (($(date +%s) - $(jq -r '.at // 0' "$f") > 3600)); then rm -f "$f" "${f%.json}.lock"; fi
+        continue
+      fi
+      jq -c . "$f" 2>/dev/null
+    done
+  } | jq -s -c --argjson mono "$mono" --argjson now "$now" '
+    # 設計書 §6.3: 中断 (Esc) には Stop が来ない。許可した瞬間もわからない
+    def view:
+      (($mono - (.mono // $mono))) as $age
+      | if .state == "working" then
+          (if $age > 1200 and .event != "PreToolUse" then "idle"
+           elif $age > 300 then "stalled"
+           else "working" end)
+        elif .state == "permission" then
+          (if .event == "PermissionRequest" and $age > 10 then "working" else "permission" end)
+        else "idle" end;
+    map(select((.pid // 0) > 0 or ($now - (.at // $now)) < 86400))
+    | map(. + {view: view, age: ($mono - (.mono // $mono) | floor)})
+    | sort_by(.project, .branch)'
+}
+
+dur() {
+  local s=$1
+  if ((s < 60)); then printf '%ds' "$s"
+  elif ((s < 3600)); then printf '%dm' $((s / 60))
+  elif ((s < 86400)); then printf '%dh%02dm' $((s / 3600)) $((s % 3600 / 60))
+  else printf '%dd%dh' $((s / 86400)) $((s % 86400 / 3600)); fi
+}
+
+# 5h 42%(1h20m) のように出す。値が無い、リセットを過ぎた、は ?
+usage_part() {
+  local label=$1 pct=$2 reset=$3 now=$4
+  if [[ -z $pct || -z $reset || $reset -le $now ]]; then
+    printf '%s ?' "$label"
+    return
+  fi
+  local color=default
+  if ((pct >= 90)); then color=red; elif ((pct >= 70)); then color=yellow; fi
+  printf '#[fg=%s]%s %s%%#[default](%s)' "$color" "$label" "$pct" "$(dur $((reset - now)))"
+}
+
+cmd_status() {
+  local sessions working permission idle stalled subs now usage five five_r seven seven_r at out
+  sessions=$(collect)
+  read -r working permission idle stalled subs < <(jq -r '
+    [ (map(select(.view == "working")) | length),
+      (map(select(.view == "permission")) | length),
+      (map(select(.view == "idle")) | length),
+      (map(select(.view == "stalled")) | length),
+      (map(.subagents // [] | length) | add // 0) ] | @tsv' <<<"$sessions")
+  out=""
+  ((working > 0)) && out+="#[fg=green]作業 $working#[default] "
+  ((stalled > 0)) && out+="#[fg=colour208]無応答 $stalled#[default] "
+  ((permission > 0)) && out+="#[fg=black,bg=yellow,bold] 許可待ち $permission #[default] "
+  out+="待機 $idle"
+  ((subs > 0)) && out+=" (sub $subs)"
+
+  now=$(date +%s)
+  usage=$(runtime_base)/usage.json
+  if [[ -s $usage ]]; then
+    IFS=$'\x1f' read -r five five_r seven seven_r at < <(jq -r '[
+        (.five_hour.used_percentage // "" | if . == "" then "" else floor end),
+        (.five_hour.resets_at // "" | if . == "" then "" else floor end),
+        (.seven_day.used_percentage // "" | if . == "" then "" else floor end),
+        (.seven_day.resets_at // "" | if . == "" then "" else floor end),
+        (.at // 0)] | map(tostring) | join("\u001f")' "$usage" 2>/dev/null)
+    out+=" │ $(usage_part 5h "$five" "$five_r" "$now") $(usage_part 7d "$seven" "$seven_r" "$now")"
+    # どのセッションも動いていないと更新されない。古ければ取得からの時間を出す
+    if [[ -n $at ]] && ((now - at > 1800)); then out+=" #[dim]($(dur $((now - at)))前)#[default]"; fi
+  else
+    out+=" │ 5h ? 7d ?"
+  fi
+  printf '%s\n' "$out"
+}
+
+cmd_agents() {
+  local sessions sel pane sock cur
+  sessions=$(collect)
+  if [[ $(jq 'length' <<<"$sessions") == 0 ]]; then
+    echo "動いているエージェントはありません"
+    sleep 1.5
+    return 0
+  fi
+  sel=$(jq -r '
+      def mark: {working: "● 作業中", stalled: "◌ 無応答", permission: "▲ 許可待ち", idle: "○ 待機"}[.view];
+      .[] | [ .tmux_pane // "", .tmux_socket // "",
+              (mark + "  " + .project + (if (.branch // "") != "" then " (" + .branch + ")" else "" end)),
+              ((.age | tostring) + "s 前"),
+              (if (.subagents // [] | length) > 0 then "sub " + (.subagents | length | tostring) else "" end),
+              (.tool // "") ] | map(tostring | gsub("[\u001f\n]"; " ")) | join("\u001f")' <<<"$sessions" |
+    fzf --delimiter=$'\x1f' --with-nth=3.. --prompt='agent> ' --no-sort --reverse \
+      --header='Enter: その pane へ移る') || return 0
+  IFS=$'\x1f' read -r pane sock _ <<<"$sel"
+  if [[ -z $pane ]]; then
+    echo "この Claude は tmux の外で動いています"
+    sleep 1.5
+    return 0
+  fi
+  cur=${TMUX:-}
+  cur=${cur%%,*}
+  if [[ -n $sock && -n $cur && $sock != "$cur" ]]; then
+    echo "別の tmux サーバー ($sock) の中です。tmux -S '$sock' attach で入ってください"
+    sleep 3
+    return 0
+  fi
+  tmux switch-client -t "$pane" && tmux select-window -t "$pane" && tmux select-pane -t "$pane"
+}
+
+cmd_open() {
+  local roots=() w dir name rel
+  for w in $WORKSPACES; do [[ -d $w ]] && roots+=("$w"); done
+  if ((${#roots[@]} == 0)); then
+    echo "workspace がありません ($WORKSPACES)"
+    sleep 1.5
+    return 0
+  fi
+  dir=$(
+    for w in "${roots[@]}"; do
+      printf '%s\n' "$w"
+      fd --type d --max-depth 2 --exclude node_modules --exclude .venv --exclude target . "$w" | sed 's:/$::'
+    done |
+      sed "s:^$HOME:~:" |
+      fzf --prompt='folder> ' --reverse --scheme=path \
+        --preview 'd={}; d="${d/#\~/$HOME}"; git -C "$d" log --oneline -5 2>/dev/null; echo; ls -A "$d" | head -40'
+  ) || return 0
+  dir=${dir/#\~/$HOME}
+  [[ -d $dir ]] || return 0
+
+  # セッションの名前は workspace からの相対パス (tmux で使えない . と : は _ にする)
+  rel=$dir
+  for w in "${roots[@]}"; do
+    if [[ $dir == "$w"/* ]]; then rel=${dir#"$w"/}; break; fi
+    if [[ $dir == "$w" ]]; then rel=$(basename "$w"); break; fi
+  done
+  name=${rel//[.:]/_}
+  # 同じ名前のセッションが別のディレクトリのものなら (~/src/foo と ~/work/foo、foo.bar と foo_bar など)、
+  # workspace の名前を前に付け、それでもぶつかればパスのハッシュを付ける
+  local path cand
+  for cand in "$name" "$(basename "$(dirname "$dir")")_$name" "${name}_$(printf '%s' "$dir" | md5sum | cut -c1-6)"; do
+    cand=${cand//[.:]/_}
+    # display-message は、セッションが無くても 0 で終わる (今のセッションを返す) ので、先に有無を確かめる
+    if ! tmux has-session -t "=$cand" 2>/dev/null; then name=$cand; break; fi
+    path=$(tmux display-message -p -t "=$cand:" '#{session_path}' 2>/dev/null) || path=""
+    if [[ $path == "$dir" ]]; then name=$cand; break; fi
+    name=$cand
+  done
+
+  if ! tmux has-session -t "=$name" 2>/dev/null; then
+    tmux new-session -d -s "$name" -c "$dir"
+  fi
+  if [[ -n ${TMUX:-} ]]; then
+    tmux switch-client -t "=$name"
+  else
+    exec tmux attach -t "=$name"
+  fi
+}
+
+case "${1:-status}" in
+  status) cmd_status 2>/dev/null || echo "HUD ?" ;;
+  agents) cmd_agents ;;
+  open) cmd_open ;;
+  json) collect | jq . ;;
+  *)
+    echo "使い方: agent-devkit-hud status | agents | open | json" >&2
+    exit 2
+    ;;
+esac
