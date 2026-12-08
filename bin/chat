@@ -21,6 +21,9 @@ TOKEN_FILE=$TOKEN_DIR/.env
 CONF=${AGENT_DEVKIT_CHAT_TMUX_CONF:?}
 
 export LANG=${LANG:-C.UTF-8}
+# tmux のソケットの場所。home-manager の tmux はシェルの環境変数 (hm-session-vars) で TMUX_TMPDIR を決めるが、
+# systemd のサービスはそれを読まないので、同じ式で決める (サービスとシェルで同じソケットを見るように)
+export TMUX_TMPDIR=${TMUX_TMPDIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}}
 # claude は公式のインストーラーが ~/.local/bin に入れる
 export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:$PATH"
 
