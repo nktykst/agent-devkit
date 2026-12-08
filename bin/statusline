@@ -1,0 +1,63 @@
+# shellcheck shell=bash
+# Claude Code の statusLine (設計書 §6.2)。
+# 1. 入力の rate_limits (プランの使用率。アカウント全体の値) を記録し、tmux の HUD とダッシュボードが読む
+# 2. 1 行を表示する: モデル、プロジェクト (ブランチ)、コンテキストの使用率、5 時間の使用率
+# 3. install.sh が退避した元の statusLine (~/.config/agent-devkit/statusline-chain) があれば、続けて呼んで後ろに付ける
+
+CHAIN=${XDG_CONFIG_HOME:-$HOME/.config}/agent-devkit/statusline-chain
+
+usage_file() {
+  local base=${XDG_RUNTIME_DIR:-}
+  if [[ -z $base || ! -d $base ]]; then base=/tmp/agent-devkit-$(id -u); fi
+  printf '%s/agent-devkit/usage.json' "$base"
+}
+
+record() {
+  local input=$1 file dir tmp
+  jq -e '.rate_limits | type == "object"' <<<"$input" >/dev/null 2>&1 || return 0
+  file=$(usage_file)
+  dir=${file%/*}
+  mkdir -p "$dir" && chmod 700 "$dir"
+  [[ -O $dir ]] || return 0
+  tmp=$(mktemp "$dir/.usage.XXXXXX") || return 0
+  jq -c --argjson at "$(date +%s)" '{five_hour: .rate_limits.five_hour, seven_day: .rate_limits.seven_day, at: $at}' \
+    <<<"$input" >"$tmp" 2>/dev/null && mv -f "$tmp" "$file"
+  rm -f "$tmp"
+}
+
+line() {
+  local input=$1 model cwd project branch ctx five
+  IFS=$'\x1f' read -r model cwd ctx five < <(jq -r '[
+      (.model.display_name // ""),
+      (.workspace.current_dir // .cwd // ""),
+      (.context_window.used_percentage // "" | if . == "" then "" else (floor | tostring) end),
+      (.rate_limits.five_hour.used_percentage // "" | if . == "" then "" else (floor | tostring) end)
+    ] | map(tostring | gsub("[\u001f\n]"; " ")) | join("\u001f")' <<<"$input" 2>/dev/null)
+  project=$(basename "$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || printf '%s' "${cwd:-?}")")
+  branch=$(git -C "$cwd" branch --show-current 2>/dev/null || true)
+  printf '[%s] %s%s' "${model:-?}" "$project" "${branch:+ ($branch)}"
+  if [[ -n $ctx ]]; then printf ' | ctx %s%%' "$ctx"; fi
+  if [[ -n $five ]]; then printf ' | 5h %s%%' "$five"; fi
+  return 0
+}
+
+main() {
+  local input out chain
+  input=$(cat)
+  record "$input" || true
+  out=$(line "$input")
+  if [[ -s $CHAIN ]]; then
+    chain=$(cat "$CHAIN")
+    # 自分自身は呼ばない (何度 install しても輪にならないように)
+    if [[ $chain != *agent-devkit-statusline* ]]; then
+      local extra
+      # 連鎖先が失敗・タイムアウトしても、自分の 1 行は必ず出す (出力があればそれも使う)
+      extra=$(printf '%s' "$input" | timeout 5 bash -c "$chain" 2>/dev/null | head -n 3) || true
+      if [[ -n $extra ]]; then out="$out | $extra"; fi
+    fi
+  fi
+  printf '%s\n' "$out"
+}
+
+main
+exit 0

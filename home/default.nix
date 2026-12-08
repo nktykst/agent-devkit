@@ -33,6 +33,24 @@ let
     runtimeInputs = [ pkgs.jq pkgs.coreutils pkgs.git pkgs.just agent-devkit-discord-send ];
     text = builtins.readFile ../hooks/verify-gate;
   };
+  # tmux の HUD (設計書 §6.6): hook が状態を書き、statusline が使用率を書き、hud が読んで表示する
+  agent-devkit-hud-event = pkgs.writeShellApplication {
+    name = "agent-devkit-hud-event";
+    runtimeInputs = [ pkgs.jq pkgs.coreutils pkgs.gawk pkgs.git pkgs.util-linux ];
+    text = builtins.readFile ../hooks/hud-event;
+  };
+  agent-devkit-statusline = pkgs.writeShellApplication {
+    name = "agent-devkit-statusline";
+    runtimeInputs = [ pkgs.jq pkgs.coreutils pkgs.git ];
+    text = builtins.readFile ../bin/statusline;
+  };
+  agent-devkit-hud = pkgs.writeShellApplication {
+    name = "agent-devkit-hud";
+    # fzf の --preview の中の $ は fzf が展開するので SC2016 を外す
+    excludeShellChecks = [ "SC2016" ];
+    runtimeInputs = [ pkgs.jq pkgs.coreutils pkgs.gawk pkgs.gnused pkgs.git pkgs.fzf pkgs.fd pkgs.tmux ];
+    text = builtins.readFile ../bin/hud;
+  };
   # Discord から話しかける Claude Code (Channels)。resurrect / continuum を読まない専用の tmux 設定で動かす
   agent-devkit-chat-tmux-conf = pkgs.writeText "agent-devkit-chat.tmux.conf" ''
     set -g mouse on
@@ -60,7 +78,11 @@ in
     agent-devkit-verify-gate
     agent-devkit-discord-send
     agent-devkit-chat
+    agent-devkit-hud
+    agent-devkit-hud-event
+    agent-devkit-statusline
     bun
+    fzf
     neovim
     just
     lazygit
@@ -93,6 +115,11 @@ in
         extraConfig = ''
           set -g @continuum-restore 'on'
           set -g @continuum-save-interval '15'
+          # HUD: エージェントの数とプランの使用率 (agent-devkit-hud)。
+          # continuum は status-right に保存の処理を足して動くので、continuum を読み込む前に設定する
+          set -g status-interval 5
+          set -g status-right-length 120
+          set -g status-right "#(${agent-devkit-hud}/bin/agent-devkit-hud status) "
         '';
       }
     ];
@@ -100,6 +127,10 @@ in
       set -g renumber-windows on
       set -g set-clipboard on
       set -ga terminal-overrides ",xterm-256color:RGB"
+
+      # prefix f: workspace のフォルダへ、prefix a: エージェントの pane へ
+      bind f display-popup -E -w 80% -h 70% "${agent-devkit-hud}/bin/agent-devkit-hud open"
+      bind a display-popup -E -w 80% -h 50% "${agent-devkit-hud}/bin/agent-devkit-hud agents"
     '';
   };
 
