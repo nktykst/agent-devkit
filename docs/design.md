@@ -179,7 +179,7 @@ v1 は**見るだけ**にする。画面から Claude に指示したり、許�
 **トークン量をプロジェクトに結びつける方法**: OTel のメトリクスには作業ディレクトリが付かない（公式に、workspace の属性はメトリクスに付けないとされている）。そこで、メトリクスに既定で付く `session.id` を、hook で受けた `session_id` → `cwd` の対応と突き合わせる。`/clear` や `/resume` で `session_id` が変わっても、新しい id の `SessionStart` が同じ `cwd` で来るので、それを使う。対応の取れない分は「不明」にまとめる。補助として `OTEL_METRICS_INCLUDE_REPOSITORY=true` で付くリポジトリ名も残す（worktree は区別できない）。
 
 **OTel の設定**:
-- `CLAUDE_CODE_ENABLE_TELEMETRY=1`、`OTEL_METRICS_EXPORTER=otlp`、`OTEL_EXPORTER_OTLP_PROTOCOL=http/json`（サーバーで protobuf を解かずに済む）、送り先は 6.4 の受け口
+- `CLAUDE_CODE_ENABLE_TELEMETRY=1`、`OTEL_METRICS_EXPORTER=otlp`、`OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=http/json`（サーバーで protobuf を解かずに済む）、送り先は 6.4 の受け口
 - 集計の仕方は既定の **delta** のまま受けて、足し合わせる。ダッシュボードが止まっている間に送られた分は失われる（画面に欠けた時間帯を出す）
 - 送る間隔は `OTEL_METRIC_EXPORT_INTERVAL=10000`（10 秒）。既定の 60 秒だと、kill や夜の電源オフで最後の最大 60 秒分が失われる
 - OTel のログ（`OTEL_LOGS_EXPORTER`）は使わない。プロンプトの中身を含みうるため。`OTEL_LOG_USER_PROMPTS` も有効にしない
@@ -258,6 +258,12 @@ Phase 4 は 2 つに分けて作る。
   - `Host` が `localhost`、`127.0.0.1`、`*.ts.net` 以外の要求は断る（DNS rebinding で、よそのページから読まれないように）。
   - 出したくないプロジェクトは、`projects.toml` に `dashboard = false` と書く。その中のセッションは「その他」になる。
 - **4b（トークン量）:** OpenTelemetry の受け口と、SQLite での集計。
+  - 受け口（`agent-devkit-ingest`）は画面と別のプロセスにする。画面の側はデータベースを読むだけで開く。
+  - メトリクスにはメールアドレスなども付いてくるので、生の記録は残さない。日、セッション、リポジトリ、モデル、出どころ、種類ごとに足した値だけを残す。
+  - 同じ中身の再送は、本文のハッシュ（1 日だけ残す）で見分けて 1 回だけ足す。
+  - 着いた時点のセッションの `cwd` から、元のリポジトリを引いて一緒に残す。worktree を消した後や、セッションが別のリポジトリへ移った後も正しく分かれる。hook より先に着いた分は、後から結びつける。
+  - 受け口が止まっていた時間帯を画面に出す。電源が切れていた間は除く。止まったまま再起動すると、再起動より前の欠けは出ない（既知の制限）。
+  - 金額は API の定価での換算なので、画面にそう書く。
 
 §5 の Phase 4 の完了条件のうち、トークン量の一致と、受け口のポートの条件は 4b で、残りは 4a で確かめる。
 

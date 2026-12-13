@@ -113,6 +113,7 @@ eq "サブエージェントは数える" 1 "$(jq '.subagents | length' "$S/s3.j
 # SessionEnd
 ev s2 SessionEnd
 eq "SessionEnd で一覧から外す" "" "$(view s2)"
+eq "SessionEnd の後も cwd は残す (後から届くトークン量のため)" "$R" "$(st s2 cwd)"
 # 遅れて着いたイベントは、hook を始めた時刻が終わりの印より古い。印の時刻を先にずらしてまねる
 jq '.mono = 99999999' "$S/s2.json" >"$W/t" && mv "$W/t" "$S/s2.json"
 ev s2 Stop
@@ -202,6 +203,11 @@ eq "連鎖先が自分自身なら呼ばない" "[M] proj (feat) | ctx 12% | 5h 
 eq "rate_limits が無くても動く" "[M] proj (feat)" "$(jq 'del(.rate_limits, .context_window)' <<<"$input" | sh_ "$HERE/bin/statusline")"
 age_usage=$(jq -r '.five_hour.used_percentage' "$XDG_RUNTIME_DIR/agent-devkit/usage.json")
 eq "rate_limits が無い入力では記録を消さない" 42.7 "$age_usage"
+
+# 受け口のトークンを渡すヘッダー (ファイルの末尾に改行が無くても動く)
+mkdir -p "$HOME/.secrets"
+printf 'abc' >"$HOME/.secrets/dashboard-ingest"
+eq "otelHeadersHelper" '{"Authorization":"Bearer abc"}' "$(sh_ "$HERE/bin/otel-headers" | jq -c .)"
 
 echo "---"
 echo "ok: $pass, NG: $fail"

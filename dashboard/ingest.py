@@ -1,0 +1,177 @@
+"""OpenTelemetry のメトリクスの受け口 (設計書 §6.2、§6.4)。
+
+- 127.0.0.1 だけで待ち受け、`tailscale serve` では出さない。画面とは別のプロセスにする
+- 送られてくる属性にはメールアドレスなども入っている。保存するのは、日、セッション、モデル、
+  メインかサブエージェントか、トークンの種類、量だけ
+"""
+
+import asyncio
+import contextlib
+import datetime
+import hashlib
+import hmac
+import json
+import logging
+import math
+import os
+import re
+import sqlite3
+import time
+from pathlib import Path
+
+import collect
+import usage_db
+import uvicorn
+from fastapi import FastAPI, Request, Response
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+MAX_BODY = 4 * 1024 * 1024
+TICK = 10
+SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
+
+log = logging.getLogger("uvicorn.error")
+
+
+def token_file() -> Path:
+    return Path.home() / ".secrets" / "dashboard-ingest"
+
+
+def parse(body: dict) -> list[tuple]:
+    """OTLP の JSON から (日, セッション, モデル, 出どころ, 種類, 量) を取り出す。"""
+    rows = []
+    for resource in body.get("resourceMetrics", []):
+        for scope in resource.get("scopeMetrics", []):
+            for metric in scope.get("metrics", []):
+                name = metric.get("name")
+                if name not in ("claude_code.token.usage", "claude_code.cost.usage"):
+                    continue
+                data = metric.get("sum", {})
+                if data.get("aggregationTemporality") not in (1, "AGGREGATION_TEMPORALITY_DELTA"):
+                    # 累積の値を足すと何重にも数えてしまう
+                    log.warning("delta でないメトリクスを捨てました: %s", name)
+                    continue
+                for point in data.get("dataPoints", []):
+                    attrs = {a["key"]: a.get("value", {}).get("stringValue") for a in point.get("attributes", [])}
+                    session = attrs.get("session.id") or ""
+                    kind = "cost" if name == "claude_code.cost.usage" else attrs.get("type")
+                    # int64 は、JSON では文字列でもよいことになっている
+                    value = float(point.get("asDouble", point.get("asInt", 0)))
+                    if not SESSION_ID.fullmatch(session) or kind not in usage_db.KINDS:
+                        continue
+                    if not math.isfinite(value) or value <= 0:
+                        continue
+                    day = datetime.date.fromtimestamp(int(point["timeUnixNano"]) / 1e9).isoformat()
+                    model = (attrs.get("canonical_model") or attrs.get("model") or "不明")[:100]
+                    source = (attrs.get("query_source") or "不明")[:40]
+                    rows.append((day, session, model, source, kind, value))
+    return rows
+
+
+async def repo_of(cwd: str) -> str:
+    """worktree を消した後も結びつくよう、元のリポジトリのパスにする。git でなければ cwd のまま。"""
+    try:
+        common = (await collect.git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")).strip()
+        if os.path.basename(common) == ".git":
+            return os.path.realpath(os.path.dirname(common))
+        return os.path.realpath((await collect.git(cwd, "rev-parse", "--show-toplevel")).strip())
+    except collect.CollectError:
+        return os.path.realpath(cwd)
+
+
+class Ingest:
+    def __init__(self) -> None:
+        self.db = usage_db.open_rw()
+        self.repos: dict[str, str] = {}  # cwd → repo
+        self.span: int | None = None
+
+    async def session_repo(self, session: str) -> str | None:
+        """hud-event の記録から、セッションの今のリポジトリを引く。"""
+        file = collect.usage_file().parent / "sessions" / f"{session}.json"
+        try:
+            cwd = json.loads(file.read_text()).get("cwd")
+        except (OSError, ValueError, AttributeError):
+            return None
+        if not isinstance(cwd, str) or not cwd.startswith("/"):
+            return None
+        if cwd not in self.repos:
+            self.repos[cwd] = await repo_of(cwd)
+        return self.repos[cwd]
+
+    async def receive(self, raw: bytes) -> None:
+        rows = parse(json.loads(raw))
+        if not rows:
+            return
+        repos = {s: await self.session_repo(s) or "" for s in {r[1] for r in rows}}
+        usage_db.add(self.db, hashlib.sha256(raw).hexdigest(), rows, repos, time.time())
+
+    async def tick(self) -> None:
+        """動いていた時間を記録し、プロジェクトのわからない分を引き直す。"""
+        now = time.time()
+        with self.db:
+            if self.span is None:
+                boot = now - float(Path("/proc/uptime").read_text().split()[0])
+                self.span = self.db.execute("INSERT INTO uptime (start, end, boot) VALUES (?, ?, ?)", (now, now, boot)).lastrowid
+            else:
+                self.db.execute("UPDATE uptime SET end = ? WHERE id = ?", (now, self.span))
+        for session in usage_db.unknown_sessions(self.db):
+            if repo := await self.session_repo(session):
+                usage_db.resolve(self.db, session, repo)
+
+    async def loop(self) -> None:
+        while True:
+            try:
+                await self.tick()
+            except Exception:
+                log.exception("記録を更新できません")
+            await asyncio.sleep(TICK)
+
+
+def create_app(token: str) -> FastAPI:
+    if len(token) < 16:
+        raise ValueError("受け口のトークンが短すぎます")
+    expected = f"Bearer {token}".encode()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.ingest = ingest = Ingest()
+        task = asyncio.create_task(ingest.loop())
+        yield
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        ingest.db.close()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+
+    @app.post("/v1/metrics")
+    async def metrics(request: Request) -> Response:
+        if not hmac.compare_digest(request.headers.get("authorization", "").encode(), expected):
+            return Response(status_code=401)
+        raw = b""
+        async for chunk in request.stream():
+            raw += chunk
+            if len(raw) > MAX_BODY:
+                return Response(status_code=413)
+        try:
+            await request.app.state.ingest.receive(raw)
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError) as e:
+            log.warning("読めないメトリクスです: %s", type(e).__name__)
+            return Response(status_code=400)
+        except sqlite3.Error as e:
+            log.warning("記録できません: %s", e)
+            return Response(status_code=503)  # 送る側が送り直す
+        return Response("{}", media_type="application/json")
+
+    return app
+
+
+if __name__ == "__main__":
+    uvicorn.run(
+        create_app(token_file().read_text().strip()),
+        host="127.0.0.1",
+        port=int(os.environ.get("AGENT_DEVKIT_INGEST_PORT", "8791")),
+        access_log=False,
+        server_header=False,
+        timeout_graceful_shutdown=2,
+    )
