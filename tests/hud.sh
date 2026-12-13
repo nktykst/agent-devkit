@@ -204,6 +204,23 @@ eq "rate_limits が無くても動く" "[M] proj (feat)" "$(jq 'del(.rate_limits
 age_usage=$(jq -r '.five_hour.used_percentage' "$XDG_RUNTIME_DIR/agent-devkit/usage.json")
 eq "rate_limits が無い入力では記録を消さない" 42.7 "$age_usage"
 
+# 時系列のためのイベント
+E="$XDG_RUNTIME_DIR/agent-devkit/events.jsonl"
+rm -f "$E"
+ev t1 PreToolUse '{"tool_name":"Bash","tool_use_id":"u1","agent_id":"a1","agent_type":"Explore","tool_input":{"command":"秘密のコマンド"}}'
+ev t1 PostToolUseFailure '{"tool_name":"Bash","tool_use_id":"u1","duration_ms":12,"is_interrupt":true,"error":"秘密のエラー"}'
+ev t1 Notification '{"notification_type":"idle_prompt"}'
+eq "イベントを順に残す (サブエージェントのものも。Notification は除く)" "PreToolUse u1 a1 Explore|PostToolUseFailure u1 12 true" \
+  "$(jq -rs '[(.[0] | "\(.event) \(.tool_use) \(.agent) \(.agent_type)"), (.[1] | "\(.event) \(.tool_use) \(.dur) \(.interrupted)")] + (.[2:] | map(.event)) | join("|")' "$E")"
+ev t2 SessionStart '{"source":"resume"}'
+eq "再開かどうかを残す" resume "$(jq -r 'select(.session == "t2") | .source' "$E")"
+eq "コマンドとエラーの中身は残さない" 0 "$(grep -c '秘密' "$E" || true)"
+eq "時刻は小数の秒" true "$(jq -s --argjson now "$(date +%s)" '.[0].at | . > $now - 60 and . < $now + 60' "$E")"
+size=$(stat -c %s "$E")
+AGENT_DEVKIT_EVENTS_MAX=10 ev t1 Stop
+eq "溜まりすぎたら足さない" "$size" "$(stat -c %s "$E")"
+eq "足さなくても状態は変える" idle "$(st t1)"
+
 # 受け口のトークンを渡すヘッダー (ファイルの末尾に改行が無くても動く)
 mkdir -p "$HOME/.secrets"
 printf 'abc' >"$HOME/.secrets/dashboard-ingest"

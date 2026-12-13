@@ -99,6 +99,83 @@ function agents(d) {
   });
 }
 
+const STATUS = { ok: "", failed: "失敗", interrupted: "中断", running: "実行中", permission: "許可待ち", none: "結果なし" };
+const TONE = { failed: "failed", interrupted: "failed", running: "running", permission: "failed", none: "meta" };
+const seconds = (s) => (s < 10 ? `${s.toFixed(1)}秒` : duration(s));
+const clock = (s) => {
+  const d = new Date(s * 1000);
+  const day = d.toDateString() === new Date().toDateString() ? "" : `${d.getMonth() + 1}/${d.getDate()} `;
+  return day + d.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+};
+const traces = new Map(); // 開いているセッションの時系列。id → 応答
+
+function traceView(t) {
+  if (t.error) return el("p", { className: "error", textContent: t.error });
+  const now = Date.now() / 1000;
+  return el("div", { className: "trace" },
+    ...t.turns.map((turn) => {
+      // 指示の応答が終わった後も、バックグラウンドのサブエージェントは続くことがある
+      const end = Math.max(turn.end ?? now, ...turn.items.map((i) => i.end ?? now));
+      const span = Math.max(end - turn.start, 0.001);
+      return el("section", {},
+        el("h4", {}, `${clock(turn.start)}  ${seconds((turn.end ?? now) - turn.start)}`,
+          turn.status === "ok" ? null : el("span", { className: TONE[turn.status], textContent: ` ${STATUS[turn.status]}` })),
+        turn.items.length ? el("ul", {}, ...turn.items.map((i) => {
+          const bar = el("i");
+          bar.style.marginLeft = `${Math.max(0, ((i.start - turn.start) / span) * 100)}%`;
+          // 結果の来なかったものは、いつ終わったかわからないので、長さも時間も出さない
+          const unknown = i.status === "none" && i.kind === "tool";
+          bar.style.width = unknown ? "2px" : `${Math.min(100, (((i.end ?? now) - i.start) / span) * 100)}%`;
+          if (i.status === "failed" || i.status === "interrupted") bar.className = "bad";
+          const label = i.kind === "agent" ? `サブエージェント ${i.name || ""}` : i.name || "ツール";
+          return el("li", { className: i.agent && i.kind === "tool" ? "nested" : "" },
+            el("span", {}, label, STATUS[i.status] ? el("b", { className: TONE[i.status], textContent: ` ${STATUS[i.status]}` }) : null),
+            el("span", { className: "meta", textContent: unknown ? "" : [seconds(i.dur ?? (i.end ?? now) - i.start), i.wait ? `許可待ち ${seconds(i.wait)}` : ""].filter(Boolean).join(" · ") }),
+            bar);
+        })) : el("p", { className: "meta", textContent: "ツールは使っていません" }),
+        turn.omitted ? el("p", { className: "meta", textContent: `この指示の古い ${turn.omitted} 件は省いています` }) : "");
+    }),
+    t.omitted ? el("p", { className: "meta", textContent: `これより古い ${t.omitted} 回の指示は省いています` }) : null);
+}
+
+async function loadTrace(id, box) {
+  let got;
+  try {
+    const r = await fetch(`/trace/${id}`);
+    got = await r.json();
+  } catch {
+    got = { error: "読み込めません" };
+  }
+  traces.set(id, got);
+  box.replaceChildren(traceView(got));
+}
+
+function session(s) {
+  if (s.none) return el("li", { className: s.error ? "error" : "empty", textContent: s.none });
+  const key = `session:${s.id}`;
+  const box = el("div");
+  if (traces.has(s.id)) box.append(traceView(traces.get(s.id))); // 描き直しで高さが変わると、読んでいる位置が跳ねる
+  const d = details(key, "", box);
+  d.firstChild.append(...[
+    el("span", { className: "name", textContent: s.project }), s.alive ? el("span", { className: "ok", textContent: "動作中" }) : null, ago(s.end),
+    el("span", { className: "meta", textContent: `${duration(s.end - s.start)} · 指示 ${s.turns} · ツール ${s.tools}` }),
+    s.failed ? el("span", { className: "failed", textContent: `失敗 ${s.failed}` }) : null].filter(Boolean));
+  const show = () => {
+    if (!d.open) return traces.delete(s.id);
+    box.replaceChildren(traces.has(s.id) ? traceView(traces.get(s.id)) : el("p", { className: "empty", textContent: "読み込み中" }));
+    loadTrace(s.id, box);
+  };
+  d.addEventListener("toggle", show);
+  return el("li", {}, d);
+}
+
+function sessions(d) {
+  const none = { none: d.sessions_error || "まだ記録がありません", error: Boolean(d.sessions_error) };
+  const focus = document.activeElement?.id;
+  patch($("sessions"), d.sessions.length ? d.sessions : [none], session);
+  if (focus && document.activeElement?.id !== focus) $(focus)?.focus();
+}
+
 const compact = new Intl.NumberFormat("ja-JP", { notation: "compact", maximumFractionDigits: 1 });
 const money = (v) => (v > 0 && v < 0.01 ? "$0.01 未満" : `$${v.toFixed(2)}`);
 const SOURCE = { main: "メイン", subagent: "サブエージェント", auxiliary: "補助" };
@@ -255,6 +332,7 @@ function render(d) {
   headline(d);
   usage(d.usage);
   agents(d);
+  sessions(d);
   tokens(d.tokens);
   projects(d);
 }
