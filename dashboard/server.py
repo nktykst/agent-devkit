@@ -123,7 +123,14 @@ class Hub:
         hidden = {p["path"] for p in self.listed or [] if p["hidden"]}
         projects = [p for p in self.projects if p["path"] not in hidden]
         # bare リポジトリや、worktree だけを登録したときは、記録の場所が登録したパスと違う
-        trees = {w["path"]: p["name"] for p in projects for w in p["worktrees"] if w["path"] not in hidden}
+        trees = {}
+        for p in projects:
+            around = {w["path"] for w in p["worktrees"] if Path(p["path"]).is_relative_to(w["path"])}
+            if around and p["path"] not in around:
+                continue  # リポジトリの一部だけを登録している。worktree には、登録していない部分も入る
+            for w in p["worktrees"]:
+                if w["path"] not in around and not any(Path(w["path"]).is_relative_to(h) for h in hidden):
+                    trees[w["path"]] = p["name"]
         return trees | {p["path"]: p["name"] for p in projects}
 
     async def refresh_sessions(self) -> None:

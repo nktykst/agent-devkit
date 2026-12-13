@@ -189,6 +189,21 @@ class Flow(Base):
                         {"path": "/wt2", "name": "own", "worktrees": []}]
         self.assertEqual(hub.shown(), {"/bare": "bare", "/wt1": "bare", "/wt2": "own"})
 
+    def test_names_do_not_spread_to_unlisted_places(self):
+        hub = server.Hub()
+        # リポジトリの一部だけを登録した
+        hub.listed = [{"path": "/mono/app", "hidden": False}]
+        hub.projects = [{"path": "/mono/app", "name": "app", "worktrees": [{"path": "/mono"}, {"path": "/mono-wt"}]}]
+        self.assertEqual(hub.shown(), {"/mono/app": "app"})
+        # 見せない場所の中の、1 つだけを見せる
+        hub.listed = [{"path": "/bare", "hidden": True}, {"path": "/bare/f1", "hidden": False}]
+        hub.projects = [{"path": "/bare/f1", "name": "f1", "worktrees": [{"path": "/bare/f1"}, {"path": "/bare/f2"}]}]
+        self.assertEqual(hub.shown(), {"/bare/f1": "f1"})
+        # リポジトリの中にある worktree だけを登録した
+        hub.listed = [{"path": "/r/wt/x", "hidden": False}]
+        hub.projects = [{"path": "/r/wt/x", "name": "x", "worktrees": [{"path": "/r"}, {"path": "/r/wt/x"}, {"path": "/other"}]}]
+        self.assertEqual(hub.shown(), {"/r/wt/x": "x", "/other": "x"})
+
     def test_bad_lines_do_not_block(self):
         r, now = self.repo(), time.time()
         good = {"session": "s", "at": now, "event": "Stop", "cwd": str(r)}
