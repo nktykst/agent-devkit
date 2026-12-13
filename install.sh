@@ -10,6 +10,12 @@ step() { printf '\n== %s\n' "$*"; }
 
 command -v nix >/dev/null || { echo "nix がありません"; exit 1; }
 
+# ダッシュボードの受け口のトークン。サービスが起動の条件にしているので、先に作る
+mkdir -p "$HOME/.secrets" && chmod 700 "$HOME/.secrets"
+if [[ ! -s $HOME/.secrets/dashboard-ingest ]]; then
+  (umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$HOME/.secrets/dashboard-ingest")
+fi
+
 step "1. home-manager"
 out=$(nix build --extra-experimental-features 'nix-command flakes' --no-link --print-out-paths --impure "$REPO#homeConfigurations.default.activationPackage")
 HOME_MANAGER_BACKUP_EXT=hm-bak "$out/activate"
@@ -89,5 +95,21 @@ else
   echo "statusLine: 替えました"
 fi
 
-mkdir -p "$HOME/.secrets" && chmod 700 "$HOME/.secrets"
+# トークン量を受け口に送る (§6.2)。ほかの送り先に送る設定がすでにあれば、触らない
+otel=$(jq -n '{CLAUDE_CODE_ENABLE_TELEMETRY: "1", OTEL_METRICS_EXPORTER: "otlp", OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: "http/json",
+  OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "http://127.0.0.1:8791/v1/metrics", OTEL_METRIC_EXPORT_INTERVAL: "10000"}')
+headers="$bin/agent-devkit-otel-headers"
+if jq -e --argjson o "$otel" --arg h "$headers" '(.env // {}) as $e | .otelHeadersHelper == $h and ($o | to_entries | all($e[.key] == .value))' "$settings" >/dev/null; then
+  echo "トークン量: 設定済み"
+elif jq -e --argjson o "$otel" --arg h "$headers" '(.otelHeadersHelper // $h) != $h
+    or (.env // {} | to_entries | any((.key | test("^OTEL_|^CLAUDE_CODE_ENABLE_TELEMETRY$")) and $o[.key] != .value))' "$settings" >/dev/null; then
+  echo "トークン量: 別の OpenTelemetry の設定があるので、変えませんでした"
+else
+  if ! $backed_up; then cp "$settings" "$settings.bak-$(date +%Y%m%d%H%M%S)"; backed_up=true; fi
+  tmp=$(mktemp "$settings.XXXXXX")
+  jq --argjson o "$otel" --arg h "$headers" '.env = ((.env // {}) + $o) | .otelHeadersHelper = $h' "$settings" >"$tmp"
+  cat "$tmp" >"$settings" && rm -f "$tmp"
+  echo "トークン量: 足しました (次に起動したセッションから記録します)"
+fi
+
 [[ -r $HOME/.secrets/discord.env ]] || echo "メモ: 通知を使うには ~/.secrets/discord.env に DISCORD_WEBHOOK_URL=... を書く (chmod 600)"

@@ -52,12 +52,22 @@ let
     text = builtins.readFile ../bin/hud;
   };
   # 管制ダッシュボード (設計書 §6): hud と git と gh から集めて、読み取り専用の画面を出す
+  dashboard-python = pkgs.python3.withPackages (ps: [ ps.fastapi ps.uvicorn ]);
   agent-devkit-dashboard = pkgs.writeShellApplication {
     name = "agent-devkit-dashboard";
     runtimeInputs = [ agent-devkit-hud pkgs.git pkgs.gh ];
-    text = ''
-      exec ${pkgs.python3.withPackages (ps: [ ps.fastapi ps.uvicorn ])}/bin/python -B ${../dashboard}/server.py
-    '';
+    text = "exec ${dashboard-python}/bin/python -B ${../dashboard}/server.py";
+  };
+  # トークン量の受け口。画面が tailnet に出ていても、こちらは 127.0.0.1 だけにする
+  agent-devkit-ingest = pkgs.writeShellApplication {
+    name = "agent-devkit-ingest";
+    runtimeInputs = [ pkgs.git ];
+    text = "exec ${dashboard-python}/bin/python -B ${../dashboard}/ingest.py";
+  };
+  agent-devkit-otel-headers = pkgs.writeShellApplication {
+    name = "agent-devkit-otel-headers";
+    runtimeInputs = [ pkgs.jq ];
+    text = builtins.readFile ../bin/otel-headers;
   };
   # Discord から話しかける Claude Code (Channels)。resurrect / continuum を読まない専用の tmux 設定で動かす
   agent-devkit-chat-tmux-conf = pkgs.writeText "agent-devkit-chat.tmux.conf" ''
@@ -90,6 +100,7 @@ in
     agent-devkit-hud-event
     agent-devkit-statusline
     agent-devkit-dashboard
+    agent-devkit-otel-headers
     bun
     fzf
     neovim
@@ -172,6 +183,19 @@ in
     Unit.Description = "Read-only dashboard for agents and projects (agent-devkit)";
     Service = {
       ExecStart = "${agent-devkit-dashboard}/bin/agent-devkit-dashboard";
+      Restart = "on-failure";
+      RestartSec = 10;
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
+
+  systemd.user.services.agent-devkit-ingest = {
+    Unit = {
+      Description = "Token usage receiver for the dashboard (agent-devkit)";
+      ConditionPathExists = "%h/.secrets/dashboard-ingest"; # install.sh が作る
+    };
+    Service = {
+      ExecStart = "${agent-devkit-ingest}/bin/agent-devkit-ingest";
       Restart = "on-failure";
       RestartSec = 10;
     };

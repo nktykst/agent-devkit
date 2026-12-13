@@ -77,10 +77,11 @@ main() {
   fi
 
   if [[ $state == ended ]]; then
-    # ファイルは消さずに終わりの印を残す。hud が読むときに古い印を消す
+    # ファイルは消さずに終わりの印を残す。hud が読むときに古い印を消す。
+    # cwd は、終わりの後に届くトークン量をプロジェクトに結びつけるために残す
     tmp=$(mktemp "$dir/.$sid.XXXXXX") || return 0
-    jq -nc --arg sid "$sid" --argjson mono "$mono" --argjson at "$(date +%s)" \
-      '{session_id: $sid, state: "ended", mono: $mono, at: $at}' >"$tmp" && mv -f "$tmp" "$file"
+    jq -nc --arg sid "$sid" --argjson mono "$mono" --argjson at "$(date +%s)" --arg cwd "$cwd" \
+      '{session_id: $sid, state: "ended", cwd: $cwd, mono: $mono, at: $at}' >"$tmp" && mv -f "$tmp" "$file"
     rm -f "$tmp"
     return 0
   fi

@@ -1,0 +1,4 @@
+# shellcheck shell=bash
+# Claude Code の otelHeadersHelper: ダッシュボードの受け口のトークンを、設定ファイルに書かずに渡す (設計書 §6.2)
+value=$(<"$HOME/.secrets/dashboard-ingest")
+jq -n --arg v "Bearer $value" '{Authorization: $v}'
