@@ -112,7 +112,7 @@ class Hub:
             self.next_github = now + GITHUB_EVERY
         hidden = [p for p in self.listed or [] if p["hidden"]]
         try:
-            agents, agents_error = await collect.agents([*self.projects, *hidden]), None
+            agents, agents_error = await collect.agents([*hidden, *self.projects]), None  # 同じパスなら hidden を優先
         except collect.CollectError as e:
             log.warning("エージェントの状態を取れません: %s", e)
             agents, agents_error = [], "エージェントの状態を取れません"
