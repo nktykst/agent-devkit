@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -71,7 +72,10 @@ class Projects(Base):
     def test_list(self):
         self.assertEqual(collect.load_projects(), [])
         self.projects('[[project]]\nname="a"\npath="~/a"\n[[project]]\nname="b"\npath="~/b"\ndashboard=false\n')
-        self.assertEqual(collect.load_projects(), [{"name": "a", "path": str(self.w / "a")}])
+        self.assertEqual(collect.load_projects(), [
+            {"name": "a", "path": str(self.w / "a"), "hidden": False}, {"name": "b", "path": str(self.w / "b"), "hidden": True}])
+        self.projects('[[project]]\npath="~/a"\ndashboard="false"\n')
+        self.assertTrue(collect.load_projects()[0]["hidden"])  # 真偽値でなければ、出さないほうに倒す
         self.projects("[[project")
         with self.assertRaises(collect.CollectError):
             collect.load_projects()
@@ -91,6 +95,32 @@ class Projects(Base):
         self.assertEqual(shown["worktrees"][1]["verify"][0]["consecutive_fails"], 2)
         self.assertEqual(shown["commits"][0]["subject"], "最初")
         self.assertNotIn(str(self.w), json.dumps(shown))  # 絶対パスを出さない
+
+    def test_commit_subjects(self):
+        r = self.repo()
+        for c in ("\u2028", "\x85", "\x0c", "\x1f"):
+            self.git(r, "commit", "-q", "--allow-empty", "-m", f"a{c}b")
+        info = asyncio.run(collect.project_info({"name": "x", "path": str(r)}))
+        self.assertEqual(len(info["commits"]), 5)
+
+    def test_one_broken_worktree(self):
+        r = self.repo()
+        wt = self.w / "wt"
+        self.git(r, "worktree", "add", "-q", "--lock", "-b", "x", str(wt))
+        shutil.rmtree(wt)
+        info = asyncio.run(collect.project_info({"name": "x", "path": str(r)}))
+        self.assertEqual((info["error"], [w["dirty"] for w in info["worktrees"]]), (None, [0, None]))
+
+    def test_timeout_kills_children(self):
+        pid = self.w / "pid"
+        with self.assertRaises(collect.CollectError):
+            asyncio.run(collect.run("sh", "-c", f"sleep 60 & echo $! > '{pid}'; wait", timeout=0.5))
+        stat = Path(f"/proc/{pid.read_text().strip()}/stat")
+        for _ in range(50):
+            if not stat.exists() or stat.read_text().split()[2] == "Z":
+                return
+            time.sleep(0.1)
+        self.fail("孫プロセスが残っている")
 
     def test_missing_repo(self):
         info = asyncio.run(collect.project_info({"name": "x", "path": str(self.w / "none")}))
@@ -128,6 +158,18 @@ class Agents(Base):
         self.assertNotIn("秘密の案件", json.dumps(got, ensure_ascii=False))
         self.assertEqual([a["branch"] for a in got if a["project"] == "その他"], [""])
 
+    def test_hidden_and_unlisted_repos_in_a_listed_parent(self):
+        src = self.w / "src"
+        for name in ("secret", "unlisted", "plain"):
+            (src / name).mkdir(parents=True)
+        (src / "unlisted/.git").mkdir()
+        self.command("agent-devkit-hud", json.dumps(
+            [self.session(n, src / n, branch=f"{n}-branch", tool="mcp__client__q") for n in ("secret", "unlisted", "plain")]))
+        got = asyncio.run(collect.agents([{"name": "src", "path": str(src)},
+                                          {"name": "s", "path": str(src / "secret"), "hidden": True}]))
+        self.assertEqual([(a["project"], a["branch"], a["tool"]) for a in got],
+                         [("src", "plain-branch", "mcp__client__q"), ("その他", "", None), ("その他", "", None)])
+
     def test_order_and_subagents(self):
         got = self.collect(self.session("1", "/r/p", "idle", subagents=["a", "b"]), self.session("2", "/r/p"),
                            self.session("3", "/r/p", "permission"))
@@ -159,6 +201,32 @@ class GitHub(Base):
         self.assertEqual(collect.check_state([{"state": "PENDING"}, done("FAILURE")]), "failed")
         self.assertEqual(collect.check_state([{"state": "SUCCESS"}]), "ok")
 
+    def test_branch_ci(self):
+        def r(sha, name, conclusion):
+            return {"headSha": sha, "workflowName": name, "status": "completed", "conclusion": conclusion, "url": f"{sha}/{name}"}
+        self.assertIsNone(collect.branch_ci([], "main"))
+        runs = [r("b", "docs", "success"), r("b", "ci", "failure"), r("b", "docs", "failure"), r("a", "old", "failure")]
+        self.assertEqual(collect.branch_ci(runs, "main"), {"state": "failed", "url": "b/ci", "branch": "main"})
+        self.assertEqual(collect.branch_ci([runs[0], *runs[2:]], "main")["state"], "ok")
+
+    def test_success(self):
+        r = self.repo()
+        self.git(r, "remote", "add", "origin", "https://github.com/example/x")
+        prs = [{"number": i, "title": "t", "url": "u", "isDraft": False, "headRefName": "b", "statusCheckRollup": []} for i in range(51)]
+        (self.w / "prs").write_text(json.dumps(prs))
+        gh = self.bin / "gh"
+        gh.write_text(f"""#!/bin/sh
+case "$1" in
+  repo) echo '{{"defaultBranchRef": {{"name": "trunk"}}, "hasIssuesEnabled": false}}' ;;
+  pr) cat '{self.w}/prs' ;;
+  run) echo '[]' ;;
+  *) exit 1 ;;
+esac
+""")
+        gh.chmod(0o755)
+        got = asyncio.run(collect.github_info(str(r)))
+        self.assertEqual((got["issues"], len(got["prs"]), got["more_prs"], got["ci"]), (None, 50, True, None))
+
     def test_no_remote(self):
         self.assertIsNone(asyncio.run(collect.github_info(str(self.repo()))))
 
@@ -169,7 +237,7 @@ class GitHub(Base):
 
         async def go():
             hub = server.Hub()
-            hub.projects = [{"path": str(r)}]
+            hub.projects = [{"path": str(r), "git": True}]
             hub.github = {str(r): {"issues": [1], "at": 5}, "/gone": None}
             await hub.refresh_github()
             return hub.github
@@ -213,7 +281,9 @@ class Server(Base):
             stream = hub.stream()
             first = await asyncio.wait_for(anext(stream), 15)
             self.assertTrue(hub.wake.is_set())
-            # 変わらなければ送らない
+            # GitHub の「取得中」が終わった後は、変わらなければ送らない
+            await hub.github_task
+            await hub.refresh()
             version = hub.version
             await hub.refresh()
             self.assertEqual(hub.version, version)
@@ -222,6 +292,7 @@ class Server(Base):
             second = await asyncio.wait_for(anext(stream), 15)
             await stream.aclose()
             self.assertFalse(hub.wake.is_set())  # 見ている人がいなければ集めない
+            self.assertIsNone(hub.data)  # 次に開いた人に、古い値を出さない
             loop.cancel()
             return first, second
 
@@ -229,6 +300,28 @@ class Server(Base):
         self.assertEqual((first["agents"][0]["project"], first["agents"][0]["view"]), ("proj", "permission"))
         self.assertEqual(first["projects"][0]["worktrees"][0]["branch"], "main")
         self.assertEqual((second["agents"], second["agents_error"]), ([], None))
+
+    def test_failures_are_shown(self):
+        self.projects(f'[[project]]\nname="proj"\npath="{self.repo()}"\n')
+        self.command("agent-devkit-hud", "[]")
+
+        async def go():
+            hub = server.Hub()
+            # 1 つのプロジェクトの想定外の失敗は、そのプロジェクトだけに出る
+            with mock.patch.object(collect, "project_info", side_effect=ValueError):
+                await hub.refresh()
+            self.assertFalse(hub.payload["failed"])
+            self.assertIsNotNone(hub.payload["projects"][0]["error"])
+            # 全体の失敗は、前の値に印を付けて送る
+            with mock.patch.object(collect, "usage", side_effect=ValueError), self.assertLogs("uvicorn.error"):
+                hub.wake.set()
+                loop = asyncio.create_task(hub.loop())
+                async with asyncio.timeout(15), hub.changed:
+                    await hub.changed.wait_for(lambda: hub.payload["failed"])
+                loop.cancel()
+            self.assertEqual(len(json.loads(hub.data)["projects"]), 1)
+
+        asyncio.run(go())
 
 
 if __name__ == "__main__":

@@ -35,9 +35,26 @@ function link(url, text) {
   return el("a", { href: url, textContent: text, target: "_blank", rel: "noopener noreferrer" });
 }
 
+// 変わった行だけ作り直す。全部を作り直すと、タップの最中のリンクやフォーカスが消える
+function patch(box, items, build) {
+  items.forEach((item, i) => {
+    const json = JSON.stringify(item);
+    const old = box.children[i];
+    if (old?.json === json) return;
+    const node = build(item);
+    node.json = json;
+    if (old) old.replaceWith(node);
+    else box.append(node);
+  });
+  while (box.children.length > items.length) box.lastElementChild.remove();
+}
+
 function headline(d) {
   const h = $("headline");
-  if (d.agents_error) return h.replaceChildren(d.agents_error);
+  if (d.agents_error) {
+    document.title = "管制ダッシュボード";
+    return h.replaceChildren(d.agents_error);
+  }
   const n = (v) => d.agents.filter((a) => a.view === v).length;
   const parts = [];
   if (n("permission")) parts.push(el("span", { className: "wait", textContent: `許可待ち ${n("permission")}` }));
@@ -70,7 +87,9 @@ function usage(u) {
 }
 
 function agents(d) {
-  const items = d.agents.map((a) => {
+  const none = { none: d.agents_error || "動いているエージェントはありません" };
+  patch($("agents"), d.agents.length ? d.agents : [none], (a) => {
+    if (a.none) return el("li", { className: "empty", textContent: a.none });
     const meta = [a.branch, a.tool, a.subagents ? `サブエージェント ${a.subagents}` : ""].filter(Boolean).join(" · ");
     return el("li", {},
       el("span", { className: `state ${a.view}`, textContent: VIEW[a.view] || a.view }),
@@ -78,16 +97,14 @@ function agents(d) {
       a.at ? ago(a.at) : el("span"),
       meta && el("span", { className: "meta", textContent: meta }));
   });
-  if (!items.length) {
-    items.push(el("li", { className: "empty", textContent: d.agents_error || "動いているエージェントはありません" }));
-  }
-  $("agents").replaceChildren(...items);
 }
 
-function verifyText(v) {
-  if (v.ok) return "verify 成功";
+function verifyText(v, branch) {
+  // 記録は worktree ごとなので、切り替える前のブランチの結果なら、そう書く
+  const from = v.branch && v.branch !== branch ? ` [${v.branch}]` : "";
+  if (v.ok) return `verify 成功${from}`;
   const n = v.consecutive_fails > 1 ? ` (${v.consecutive_fails} 回連続)` : "";
-  return `verify 失敗${n}${v.gave_up ? "、人の確認待ち" : ""}`;
+  return `verify 失敗${n}${from}${v.gave_up ? "、人の確認待ち" : ""}`;
 }
 
 function details(key, title, ...children) {
@@ -97,17 +114,19 @@ function details(key, title, ...children) {
 }
 
 function worktree(project, w) {
-  const v = w.verify[0];
+  const history = w.verify || [];
+  const v = history[0];
   const li = el("li", {},
     el("span", { textContent: w.branch }),
+    w.dirty === null ? el("span", { className: "error", textContent: "git の状態を取れません" }) : null,
     w.dirty ? el("span", { className: "meta", textContent: `未コミット ${w.dirty}` }) : null,
-    v ? el("span", { className: v.ok ? "ok" : "failed", textContent: verifyText(v) })
-      : el("span", { className: "meta", textContent: "verify の記録なし" }),
+    v ? el("span", { className: v.ok ? "ok" : "failed", textContent: verifyText(v, w.branch) })
+      : el("span", { className: "meta", textContent: w.verify ? "verify の記録なし" : "verify の記録を読めません" }),
     v ? ago(Date.parse(v.time) / 1000) : null);
-  if (w.verify.length > 1) {
-    li.append(details(`verify:${project}:${w.name}`, `verify の履歴 (${w.verify.length})`,
-      el("ul", {}, ...w.verify.map((r) => el("li", {},
-        el("span", { className: r.ok ? "ok" : "failed", textContent: verifyText(r) }),
+  if (history.length > 1) {
+    li.append(details(`verify:${project}:${w.name}`, `verify の履歴 (${history.length})`,
+      el("ul", {}, ...history.map((r) => el("li", {},
+        el("span", { className: r.ok ? "ok" : "failed", textContent: verifyText(r, w.branch) }),
         el("span", { className: "meta", textContent: r.skipped ? "前に通った内容と同じ" : `${r.duration_s}秒` }),
         ago(Date.parse(r.time) / 1000))))));
   }
@@ -117,24 +136,27 @@ function worktree(project, w) {
 function github(p) {
   const g = p.github;
   if (!g) return [];
+  if (g.loading) return [el("p", { className: "empty", textContent: "GitHub の情報を取得中" })];
   const out = [];
   if (g.error) out.push(el("p", { className: "error" }, g.error, ...(g.at ? [" (", ago(g.at), "の値)"] : [])));
   if (!g.at) return out;
   if (g.ci) out.push(el("p", { className: g.ci.state }, link(g.ci.url, `${g.ci.branch} の ${CI[g.ci.state]}`)));
-  out.push(el("h4", { textContent: `PR ${g.prs.length}` }));
+  out.push(el("h4", { textContent: `PR ${g.prs.length}${g.more_prs ? "+" : ""}` }));
   out.push(el("ul", {}, ...g.prs.map((r) => el("li", {},
     link(r.url, `#${r.number} ${r.title}`),
     r.draft ? el("span", { className: "meta", textContent: "下書き" }) : null,
     r.ci ? el("span", { className: r.ci, textContent: CI[r.ci] }) : null))));
+  if (g.issues === null) return out; // Issue を使わない repo
   if (g.issues.length) {
-    out.push(details(`issues:${p.name}`, `Issue ${g.issues.length}`,
+    out.push(details(`issues:${p.name}`, `Issue ${g.issues.length}${g.more_issues ? "+" : ""}`,
       el("ul", {}, ...g.issues.map((i) => el("li", {}, link(i.url, `#${i.number} ${i.title}`))))));
   } else out.push(el("h4", { textContent: "Issue 0" }));
   return out;
 }
 
-function projects(d) {
-  const items = d.projects.map((p) => el("article", {},
+function project(p) {
+  if (p.note) return el("p", { className: p.className, textContent: p.note });
+  return el("article", {},
     el("h3", { textContent: p.name }),
     p.error ? el("p", { className: "error", textContent: p.error }) : null,
     p.git ? null : el("p", { className: "empty", textContent: "git のリポジトリではありません" }),
@@ -142,10 +164,14 @@ function projects(d) {
     el("ul", {}, ...p.worktrees.map((w) => worktree(p.name, w))),
     ...github(p),
     p.commits.length ? details(`commits:${p.name}`, "最近の commit",
-      el("ul", {}, ...p.commits.map((c) => el("li", {}, el("span", { textContent: c.subject }), ago(c.at))))) : null));
-  if (d.projects_error) items.unshift(el("p", { className: "error", textContent: d.projects_error }));
-  else if (!items.length) items.push(el("p", { className: "empty", textContent: "~/.config/agent-devkit/projects.toml にプロジェクトがありません" }));
-  $("projects").replaceChildren(...items);
+      el("ul", {}, ...p.commits.map((c) => el("li", {}, el("span", { textContent: c.subject }), ago(c.at))))) : null);
+}
+
+function projects(d) {
+  const items = [...d.projects];
+  if (d.projects_error) items.unshift({ className: "error", note: d.projects_error });
+  else if (!items.length) items.push({ className: "empty", note: "~/.config/agent-devkit/projects.toml にプロジェクトがありません" });
+  patch($("projects"), items, project);
 }
 
 function render(d) {
@@ -155,10 +181,14 @@ function render(d) {
   projects(d);
 }
 
-function status(ok) {
+function status(ok, lost = "接続が切れています。表示は古いままです") {
   document.querySelector("header").classList.toggle("lost", !ok);
-  const text = ok ? "自動で更新中" : "接続が切れています。表示は古いままです";
+  const text = ok ? "自動で更新中" : lost;
   if ($("link").textContent !== text) $("link").textContent = text;
+}
+
+function live() {
+  status(!last.failed, "サーバーがデータを集められません。表示は古いままです");
 }
 
 let source;
@@ -169,10 +199,10 @@ function connect() {
   source.onmessage = (e) => {
     heard = Date.now();
     last = JSON.parse(e.data);
-    render(last);
-    status(true);
+    if (last.agents) render(last);
+    live();
   };
-  source.addEventListener("ping", () => { heard = Date.now(); if (last) status(true); });
+  source.addEventListener("ping", () => { heard = Date.now(); if (last) live(); });
   source.onerror = () => status(false);
 }
 
