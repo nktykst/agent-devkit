@@ -212,6 +212,8 @@ ev t1 PostToolUseFailure '{"tool_name":"Bash","tool_use_id":"u1","duration_ms":1
 ev t1 Notification '{"notification_type":"idle_prompt"}'
 eq "イベントを順に残す (サブエージェントのものも。Notification は除く)" "PreToolUse u1 a1 Explore|PostToolUseFailure u1 12 true" \
   "$(jq -rs '[(.[0] | "\(.event) \(.tool_use) \(.agent) \(.agent_type)"), (.[1] | "\(.event) \(.tool_use) \(.dur) \(.interrupted)")] + (.[2:] | map(.event)) | join("|")' "$E")"
+ev t2 SessionStart '{"source":"resume"}'
+eq "再開かどうかを残す" resume "$(jq -r 'select(.session == "t2") | .source' "$E")"
 eq "コマンドとエラーの中身は残さない" 0 "$(grep -c '秘密' "$E" || true)"
 eq "時刻は小数の秒" true "$(jq -s --argjson now "$(date +%s)" '.[0].at | . > $now - 60 and . < $now + 60' "$E")"
 size=$(stat -c %s "$E")

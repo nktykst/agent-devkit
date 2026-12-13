@@ -102,7 +102,11 @@ function agents(d) {
 const STATUS = { ok: "", failed: "失敗", interrupted: "中断", running: "実行中", permission: "許可待ち", none: "結果なし" };
 const TONE = { failed: "failed", interrupted: "failed", running: "running", permission: "failed", none: "meta" };
 const seconds = (s) => (s < 10 ? `${s.toFixed(1)}秒` : duration(s));
-const clock = (s) => new Date(s * 1000).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const clock = (s) => {
+  const d = new Date(s * 1000);
+  const day = d.toDateString() === new Date().toDateString() ? "" : `${d.getMonth() + 1}/${d.getDate()} `;
+  return day + d.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+};
 const traces = new Map(); // 開いているセッションの時系列。id → 応答
 
 function traceView(t) {
@@ -121,16 +125,17 @@ function traceView(t) {
           bar.style.marginLeft = `${Math.max(0, ((i.start - turn.start) / span) * 100)}%`;
           // 結果の来なかったものは、いつ終わったかわからないので、長さも時間も出さない
           const unknown = i.status === "none" && i.kind === "tool";
-          if (!unknown) bar.style.width = `${Math.min(100, (((i.end ?? now) - i.start) / span) * 100)}%`;
+          bar.style.width = unknown ? "2px" : `${Math.min(100, (((i.end ?? now) - i.start) / span) * 100)}%`;
           if (i.status === "failed" || i.status === "interrupted") bar.className = "bad";
           const label = i.kind === "agent" ? `サブエージェント ${i.name || ""}` : i.name || "ツール";
           return el("li", { className: i.agent && i.kind === "tool" ? "nested" : "" },
             el("span", {}, label, STATUS[i.status] ? el("b", { className: TONE[i.status], textContent: ` ${STATUS[i.status]}` }) : null),
             el("span", { className: "meta", textContent: unknown ? "" : [seconds(i.dur ?? (i.end ?? now) - i.start), i.wait ? `許可待ち ${seconds(i.wait)}` : ""].filter(Boolean).join(" · ") }),
             bar);
-        })) : el("p", { className: "meta", textContent: "ツールは使っていません" }));
+        })) : el("p", { className: "meta", textContent: "ツールは使っていません" }),
+        turn.omitted ? el("p", { className: "meta", textContent: `この指示の古い ${turn.omitted} 件は省いています` }) : "");
     }),
-    t.omitted ? el("p", { className: "meta", textContent: `古い ${t.omitted} 件は省いています` }) : null);
+    t.omitted ? el("p", { className: "meta", textContent: `これより古い ${t.omitted} 回の指示は省いています` }) : null);
 }
 
 async function loadTrace(id, box) {

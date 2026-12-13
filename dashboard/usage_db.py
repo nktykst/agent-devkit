@@ -21,7 +21,7 @@ CREATE INDEX IF NOT EXISTS usage_unknown ON usage (session) WHERE repo = '';
 CREATE TABLE IF NOT EXISTS seen (hash TEXT PRIMARY KEY, at REAL NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS events (
   session TEXT, at REAL, event TEXT, tool TEXT, tool_use TEXT, agent TEXT, agent_type TEXT,
-  dur REAL, interrupted INTEGER, repo TEXT,
+  dur REAL, interrupted INTEGER, source TEXT, repo TEXT,
   PRIMARY KEY (session, at, event, tool_use, agent)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS events_at ON events (at);
