@@ -124,10 +124,10 @@ function chart(days, redraw) {
   const cols = days.map((d) => {
     const bar = el("i");
     bar.style.height = `${max ? (d.cost / max) * 100 : 0}%`;
-    const b = el("button", { type: "button", title: `${shortDay(d.name)} ${money(d.cost)}` }, bar);
+    const b = el("button", { type: "button", id: `day-${d.name}`, title: `${shortDay(d.name)} ${money(d.cost)}` }, bar);
     b.setAttribute("aria-label", `${shortDay(d.name)} ${money(d.cost)}`);
     b.setAttribute("aria-pressed", d === day);
-    b.onclick = () => { picked = d.name; redraw(); $("tokens").querySelector(".days [aria-pressed=true]").focus(); };
+    b.onclick = () => { picked = d.name; redraw(); $(`day-${d.name}`).focus(); };
     return b;
   });
   return el("div", {},
@@ -184,7 +184,7 @@ function verifyText(v, branch) {
 }
 
 function details(key, title, ...children) {
-  const d = el("details", { open: opened.has(key) }, el("summary", { textContent: title }), ...children);
+  const d = el("details", { open: opened.has(key) }, el("summary", { id: `sum-${key}`, textContent: title }), ...children);
   d.addEventListener("toggle", () => (d.open ? opened.add(key) : opened.delete(key)));
   return d;
 }

@@ -9,6 +9,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_dashboard import Base, server  # noqa: E402
@@ -65,6 +66,9 @@ class Ingest(Base):
             self.assertEqual(self.post(c, payload(temporality=2)), 200)  # 累積は足さない
             self.assertEqual(self.post(c, payload(session="../x")), 200)
             self.assertEqual(self.post(c, payload(value=-5)), 200)
+            self.assertEqual(self.post(c, payload(value=10**300)), 200)
+            deep = c.post("/v1/metrics", content=b"[" * 100000, headers={"Authorization": f"Bearer {KEY}"})
+            self.assertEqual(deep.status_code, 400)
             self.assertEqual(self.rows(), [])
         with self.assertRaises(ValueError):
             ingest.create_app("")
@@ -92,6 +96,56 @@ class Ingest(Base):
             self.session("s1", b)
             self.post(c, payload(value=2))
         self.assertEqual(self.rows(), [("s1", str(a), "output", 1.0), ("s1", str(b), "output", 2.0)])
+
+    def test_registered_subdirectories_and_hidden_worktree(self):
+        mono, a, wt, inner = self.repo("mono"), self.repo("a"), self.w / "wt", self.w / "a/inner"
+        for d in ("app", "api", "secret"):
+            (mono / d / "src").mkdir(parents=True)
+        self.git(a, "worktree", "add", "-q", "-b", "x", str(wt))
+        self.git(a, "worktree", "add", "-q", "-b", "y", str(inner))
+        self.projects("".join(f'[[project]]\nname="{n}"\npath="{p}"\ndashboard={show}\n' for n, p, show in (
+            ("APP", mono / "app", "true"), ("API", mono / "api", "true"), ("SECRET", mono / "secret", "false"),
+            ("A", a, "true"), ("WT", wt, "false"))))
+        self.command("agent-devkit-hud", "[]")
+        where = {"s1": mono / "app/src", "s2": mono / "api", "s3": mono / "secret/src", "s4": wt, "s5": inner, "s6": mono}
+        with self.client() as c:
+            for i, (sid, cwd) in enumerate(where.items()):
+                self.session(sid, cwd)
+                self.post(c, payload(session=sid, cost=float(2**i)))
+
+        async def go():
+            hub = server.Hub()
+            await hub.refresh()
+            return hub.payload["tokens"]["periods"]["1"]["projects"]
+
+        # s6 (登録していない根) は、エージェントの一覧と同じく、その repo の先に書いたプロジェクトになる
+        self.assertEqual({p["name"]: p["cost"] for p in asyncio.run(go())}, {"APP": 1 + 32, "API": 2, "A": 16, "その他": 4 + 8})
+
+    def test_git_failure_is_retried(self):
+        r = self.repo()
+        wt = self.w / "wt"
+        self.git(r, "worktree", "add", "-q", "-b", "x", str(wt))
+        self.session("s1", wt)
+
+        async def go():
+            i = ingest.Ingest()
+            with mock.patch.object(ingest.collect, "git", side_effect=ingest.collect.CollectError):
+                await i.receive(json.dumps(payload(value=1)).encode())
+            await i.tick()
+            i.db.close()
+
+        asyncio.run(go())
+        self.assertEqual(self.rows(), [("s1", str(r), "output", 1.0)])
+
+    def test_concurrent_resend(self):
+        async def go():
+            i = ingest.Ingest()
+            raw = json.dumps(payload(value=3)).encode()
+            await asyncio.gather(*(i.receive(raw) for _ in range(20)), *(i.tick() for _ in range(5)))
+            i.db.close()
+            self.assertEqual(usage_db.report(lambda _: "x")["periods"]["1"]["output"], 3)  # 受け口が止まっていても読める
+
+        asyncio.run(go())
 
     def test_late_session(self):
         r = self.repo()

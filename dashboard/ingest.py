@@ -27,6 +27,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 MAX_BODY = 4 * 1024 * 1024
 TICK = 10
+MAX_VALUE = 1e12  # 1 点の値の上限。壊れた値で合計を無限大にしない
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
 
 log = logging.getLogger("uvicorn.error")
@@ -58,7 +59,7 @@ def parse(body: dict) -> list[tuple]:
                     value = float(point.get("asDouble", point.get("asInt", 0)))
                     if not SESSION_ID.fullmatch(session) or kind not in usage_db.KINDS:
                         continue
-                    if not math.isfinite(value) or value <= 0:
+                    if not math.isfinite(value) or not 0 < value <= MAX_VALUE:
                         continue
                     day = datetime.date.fromtimestamp(int(point["timeUnixNano"]) / 1e9).isoformat()
                     model = (attrs.get("canonical_model") or attrs.get("model") or "不明")[:100]
@@ -67,25 +68,45 @@ def parse(body: dict) -> list[tuple]:
     return rows
 
 
-async def repo_of(cwd: str) -> str:
+def registered(cwd: str, projects: list[dict]) -> str | None:
+    """cwd を含む、projects.toml に登録されたパスのうち一番深いもの (出さないものも含む)。"""
+    real = Path(os.path.realpath(cwd))
+    paths = {p["path"] for p in projects}
+    for d in (real, *real.parents):
+        if str(d) in paths:
+            return str(d)
+        if (d / ".git").exists():
+            return None  # 登録したディレクトリの中の、別のリポジトリか worktree
+    return None
+
+
+async def repo_of(cwd: str) -> str | None:
     """worktree を消した後も結びつくよう、元のリポジトリのパスにする。git でなければ cwd のまま。"""
+    real = Path(os.path.realpath(cwd))
+    if not any((d / ".git").exists() for d in (real, *real.parents)):
+        return str(real)
     try:
         common = (await collect.git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")).strip()
         if os.path.basename(common) == ".git":
             return os.path.realpath(os.path.dirname(common))
         return os.path.realpath((await collect.git(cwd, "rev-parse", "--show-toplevel")).strip())
     except collect.CollectError:
-        return os.path.realpath(cwd)
+        return None  # 一時的な失敗かもしれないので、覚えずに後で引き直す
 
 
 class Ingest:
     def __init__(self) -> None:
         self.db = usage_db.open_rw()
-        self.repos: dict[str, str] = {}  # cwd → repo
+        self.repos: dict[str, str] = {}  # cwd → 元のリポジトリ
+        self.projects: list[dict] = []
         self.span: int | None = None
 
     async def session_repo(self, session: str) -> str | None:
-        """hud-event の記録から、セッションの今のリポジトリを引く。"""
+        """hud-event の記録から、セッションの今の場所を引く。
+
+        登録されたパスの中なら、そのパスにする。リポジトリの根に丸めると、サブディレクトリや
+        worktree ごとの登録 (出さないものを含む) を区別できなくなる。
+        """
         file = collect.usage_file().parent / "sessions" / f"{session}.json"
         try:
             cwd = json.loads(file.read_text()).get("cwd")
@@ -93,8 +114,15 @@ class Ingest:
             return None
         if not isinstance(cwd, str) or not cwd.startswith("/"):
             return None
+        with contextlib.suppress(collect.CollectError):  # 書きかけなら、前の一覧を使う
+            self.projects = collect.load_projects()
+        if found := registered(cwd, self.projects):
+            return found
         if cwd not in self.repos:
-            self.repos[cwd] = await repo_of(cwd)
+            repo = await repo_of(cwd)
+            if repo is None:
+                return None
+            self.repos[cwd] = repo
         return self.repos[cwd]
 
     async def receive(self, raw: bytes) -> None:
@@ -155,7 +183,7 @@ def create_app(token: str) -> FastAPI:
                 return Response(status_code=413)
         try:
             await request.app.state.ingest.receive(raw)
-        except (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError) as e:
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError, RecursionError) as e:
             log.warning("読めないメトリクスです: %s", type(e).__name__)
             return Response(status_code=400)
         except sqlite3.Error as e:
