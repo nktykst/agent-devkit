@@ -40,6 +40,20 @@ eq() { # eq <説明> <期待> <実際>
   else fail=$((fail + 1)); echo "NG   $1 (期待 '$2'、実際 '$3')"; fi
 }
 
+# モデルとエフォート
+ev m1 SessionStart
+eq "モデルがわかるまでは何も書かない" null "$(st m1 model)"
+ev m1 PreToolUse '{"tool_name":"Bash","model":"claude-opus-5-5","effort":{"level":"high"}}'
+eq "モデルとエフォートを残す" "claude-opus-5-5 high" "$(st m1 model) $(st m1 effort)"
+ev m1 UserPromptSubmit
+ev m1 PreToolUse '{"tool_name":"Read","agent_id":"a1","model":"claude-haiku-5-5","effort":{"level":"low"}}'
+ev m1 SubagentStop '{"agent_id":"a1","model":"claude-haiku-5-5","effort":{"level":"low"}}'
+eq "値の無いイベントとサブエージェントでは変えない" "claude-opus-5-5 high" "$(st m1 model) $(st m1 effort)"
+eq "hud の出力にも入る" "claude-opus-5-5" "$(sh_ "$HERE/bin/hud" json | jq -r '.[] | select(.session_id == "m1") | .model')"
+ev m1 Stop '{"model":"claude-haiku-5-5"}'
+eq "途中で変えたら追従する" "claude-haiku-5-5 " "$(st m1 model) $(st m1 effort)"
+ev m1 SessionEnd
+
 # 状態の遷移
 out=$(ev s1 SessionStart)
 eq "hook は何も出力しない" "" "$out"

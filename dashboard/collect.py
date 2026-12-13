@@ -313,6 +313,8 @@ async def agents(projects: list[dict]) -> list[dict]:
                 "view": s.get("view"),
                 "tool": s.get("tool") if place and active else None,  # MCP のツール名には案件の名前が入りうる
                 "subagents": len(s.get("subagents") or []),
+                "model": s.get("model") or None,
+                "effort": s.get("effort") or None,
                 "at": s.get("at"),
             }
         )
