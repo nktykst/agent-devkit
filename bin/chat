@@ -4,10 +4,10 @@
 # 使い方:
 #   agent-devkit-chat setup    最初の 1 回。プラグインを入れ、トークンを保存し、サービスを起動する
 #   agent-devkit-chat add <パス> [名前]   プロジェクトを一覧に足す (足したら sync)
-#   agent-devkit-chat sync     一覧のプロジェクトごとに Discord のチャンネルを作り、Claude を動かす
+#   agent-devkit-chat sync     対象のプロジェクトごとに Discord のチャンネルを作り、Claude を動かす
 #   agent-devkit-chat attach [名前]   中に入る (入れ子の tmux から抜けるときは Ctrl-b Ctrl-b d)
 #   agent-devkit-chat status
-#   start / stop / run / run-project は systemd と tmux から使う内部用
+#   start / stop / run / run-project / heal / watch は systemd と tmux から使う内部用
 #
 # セッションは 2 種類ある。
 #   全体の窓口: ボットへの DM を受ける。専用の作業ディレクトリで動く
@@ -30,6 +30,13 @@ PROJECTS_TOML=${XDG_CONFIG_HOME:-$HOME/.config}/agent-devkit/projects.toml
 # プロジェクト名 → チャンネルの ID
 CHANNELS=$STATE/channels.json
 CATEGORY=projects
+ARCHIVE=archive
+# 自動で見つけたもの: パス → 名前。ブランチを切り替えても、決めた名前 (チャンネル) を変えない
+AUTO=$STATE/auto.json
+# 最後に反映した内容。変わらない間は、watch が Discord の API を呼ばない
+SYNCED=$STATE/synced
+# 同時に動かす数の既定の上限 (projects.toml の discord_max)
+MAX=10
 API=https://discord.com/api/v10
 # home-manager のラッパーが渡す
 CONF=${AGENT_DEVKIT_CHAT_TMUX_CONF:?}
@@ -64,12 +71,112 @@ has_transcript() {
   return 1
 }
 
-# 一覧のうち discord = true のもの。1 行に 1 つ、"名前<TAB>パス"
+config() {
+  if [[ -s $PROJECTS_TOML ]]; then yq -p toml -o json "$PROJECTS_TOML"; else echo '{}'; fi
+}
+
+# 一覧に書いたもの。1 行に 1 つ、"対象か<TAB>名前<TAB>パス"
+listed() {
+  jq -r --arg home "$HOME" '.project // [] | .[]
+    | [(.discord == true), .name, (.path | sub("^~(?=/|$)"; $home))] | @tsv' <<<"$1"
+}
+
+# 対象のプロジェクト。1 行に 1 つ、"名前<TAB>パス"。一覧に書いたもの、自動で見つけたものの順で、上限まで
 projects() {
-  [[ -s $PROJECTS_TOML ]] || return 0
-  yq -p toml -o json "$PROJECTS_TOML" |
-    jq -r --arg home "$HOME" '.project // [] | .[] | select(.discord == true)
-      | [.name, (.path | sub("^~(?=/|$)"; $home))] | @tsv'
+  local conf explicit auto all max
+  conf=$(config) && explicit=$(listed "$conf") || return 1
+  auto=$(auto_projects "$conf" "$explicit") || return 1
+  max=$(jq -r --argjson d "$MAX" '.discord_max // $d' <<<"$conf") || return 1
+  all=$(awk -F'\t' '$1 == "true" {print $2 "\t" $3}' <<<"$explicit"; printf '%s' "$auto")
+  mkdir -p "$STATE"
+  awk -v m="$max" 'NF && ++n > m' <<<"$all" | cut -f1 >"$STATE/over"
+  awk -v m="$max" 'NF && ++n <= m' <<<"$all"
+}
+
+slug() { tr '[:upper:]' '[:lower:]' <<<"$1" | sed -E 's/[^a-z0-9_]+/-/g; s/^[-_]+//; s/^(.{0,50}).*/\1/; s/-+$//'; }
+
+# discord_auto のディレクトリの直下にある git リポジトリと、その worktree。一覧に書いたパスは、一覧の指定に従う
+# auto_projects <設定の JSON> <listed の出力>
+auto_projects() {
+  local conf=$1 roots root d real base flag name path line wt home main
+  local -A listed_name=() listed_flag=() known=() taken=() found=()
+  local -a order=() fresh=()
+  roots=$(jq -r --arg home "$HOME" '.discord_auto // [] | .[] | sub("^~(?=/|$)"; $home)' <<<"$conf") || return 1
+  [[ -n $roots ]] || { rm -f "$AUTO"; return 0; }
+  home=$(realpath "$HOME")
+  while IFS=$'\t' read -r flag name path; do
+    [[ -n $name ]] || continue
+    path=$(realpath -m -- "$path")
+    listed_name[$path]=$name
+    listed_flag[$path]=$flag
+    taken[$name]=1
+  done <<<"$2"
+  if [[ -s $AUTO ]]; then
+    while IFS=$'\t' read -r path name; do
+      # 消えたものの名前は空ける。一覧に書いた名前とは重ねない
+      [[ -d $path && -z ${taken[$name]:-} ]] || continue
+      known[$path]=$name
+      taken[$name]=1
+      order+=("$path")
+    done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' "$AUTO")
+  fi
+
+  # note <パス> <名前のもと>
+  note() {
+    local n h
+    [[ -z ${found[$1]:-} ]] || return 0
+    if [[ -n ${known[$1]:-} ]]; then found[$1]=${known[$1]}; return 0; fi
+    n=$(slug "$2")
+    if [[ -n ${taken[${n:-x}]:-} ]] || ! valid_name "$n"; then
+      h=$(sha256sum <<<"$1")
+      n=${n:-repo}-${h:0:6}
+    fi
+    taken[$n]=1
+    found[$1]=$n
+    fresh+=("$1")
+  }
+
+  while IFS= read -r root; do
+    # 場所ごと見えないとき (マウントされていないなど) は、全部が消えたとみなさずに止める
+    [[ -d $root ]] || { echo "discord_auto のディレクトリがありません: $root" >&2; return 1; }
+    for d in "$root"/*/; do
+      d=${d%/}
+      [[ -d $d/.git && ! -L $d ]] || continue
+      real=$(realpath "$d")
+      [[ ${listed_flag[$real]:-true} == true ]] || continue
+      wt=$(git -C "$real" worktree list --porcelain 2>/dev/null) || continue
+      base=${listed_name[$real]:-}
+      if [[ -z $base ]]; then
+        note "$real" "${real##*/}"
+        base=${found[$real]}
+      fi
+      path="" main=1
+      while IFS= read -r line; do
+        case $line in
+          "worktree "*) path=${line#worktree } ;;
+          "branch "* | detached)
+            if [[ -n $main ]]; then main=""; continue; fi
+            [[ -d $path && -z ${listed_name[$path]:-} ]] || continue
+            # エージェントの作る一時的なもの (.claude/worktrees、/tmp など) は対象にしない。
+            # 対象にすると、チャンネルの Claude が worktree を作るたびに、次の Claude が起動する
+            [[ $path == "$home"/* && ${path#"$home"} != */.* ]] || continue
+            # ブランチの無いものは一時的とみなす。rebase の間も無くなるので、動いているものはそのままにする
+            [[ $line != detached || -n ${known[$path]:-} ]] || continue
+            note "$path" "$base-${line#branch refs/heads/}"
+            ;;
+        esac
+      done <<<"$wt"
+    done
+  done <<<"$roots"
+
+  mkdir -p "$STATE"
+  # 前からあるものを先にする (上限に達しているとき、後から来たものに押し出されないように)
+  line=""
+  for path in "${order[@]}" "${fresh[@]}"; do
+    [[ -n ${found[$path]:-} ]] && line+="${found[$path]}"$'\t'"$path"$'\n'
+  done
+  jq -Rn '[inputs | select(. != "") | split("\t") | {(.[1]): .[0]}] | add // {}' <<<"$line" >"$AUTO.tmp" && mv -f "$AUTO.tmp" "$AUTO" || return 1
+  printf '%s' "$line"
 }
 
 # 名前はチャンネル名、tmux、ディレクトリ名に使うので、使える文字を絞る。hub は全体の窓口の名前
@@ -115,7 +222,7 @@ EOF
 # 話しかけてよい人 (DM でペアリングした人) の JSON の配列。居なければ失敗する。
 # 空のまま書くと、プラグインはチャンネルにいる全員を受け付けるので、呼ぶ側は失敗したら止める
 owners() {
-  jq -ce '.allowFrom // [] | select(length > 0)' "$TOKEN_DIR/access.json" 2>/dev/null
+  jq -ce '.allowFrom | select(type == "array" and length > 0)' "$TOKEN_DIR/access.json" 2>/dev/null
 }
 
 # プロジェクトのボットの状態を書く。受けるのは、そのチャンネルの、ペアリングした本人のメッセージだけ
@@ -123,16 +230,20 @@ write_access() {
   local name=$1 channel=$2 owners=$3 dir=$STATE/projects/$1/discord tmp
   mkdir -p "$dir"
   chmod 700 "$STATE/projects/$name" "$dir"
-  tmp=$(mktemp "$dir/access.json.XXXXXX")
+  tmp=$(mktemp "$dir/access.json.XXXXXX") || return 1
   # allowFrom (DM) は空にする。空でないと、DM が全部のプロジェクトのセッションにも届く
-  jq -n --arg c "$channel" --argjson o "$owners" \
-    '{dmPolicy: "allowlist", allowFrom: [], groups: {($c): {requireMention: false, allowFrom: $o}}, pending: {}}' >"$tmp"
-  mv -f "$tmp" "$dir/access.json"
+  if jq -n --arg c "$channel" --argjson o "$owners" \
+    '{dmPolicy: "allowlist", allowFrom: [], groups: {($c): {requireMention: false, allowFrom: $o}}, pending: {}}' >"$tmp"; then
+    mv -f "$tmp" "$dir/access.json"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 # 渡した一覧 (projects の出力) のウィンドウを作り、外れたものは閉じる (tmux のサーバーが動いているときに呼ぶ)
 ensure_windows() {
-  local list=$1 name path id want=" hub " n=0 self who
+  local list=$1 name path id old want=" hub " n=0 self who
   self=$(readlink -f "$0")
   if [[ -n $list ]] && ! who=$(owners); then
     log "話しかけてよい人が登録されていないので、プロジェクトの Claude を止めます"
@@ -144,14 +255,21 @@ ensure_windows() {
     [[ -n $(channel_of "$name") ]] || { log "$name: チャンネルがまだありません (agent-devkit-chat sync)"; continue; }
     [[ -d $path ]] || { log "$name: ディレクトリがありません: $path"; continue; }
     # 起動のたびに今の登録から書き直す (外した人を、前の写しのまま受け付けない)
-    write_access "$name" "$(channel_of "$name")" "$who"
+    write_access "$name" "$(channel_of "$name")" "$who" || { log "$name: ボットの状態を書けませんでした"; continue; }
     want+=" $name "
+    # 同じ名前で別のディレクトリになったときは、開き直す
+    id=$(window_of "$name")
+    if [[ -n $id ]]; then
+      old=$(tm show-options -wqv -t "$id" @path)
+      if [[ -n $old && $old != "$path" ]]; then tm kill-window -t "$id"; fi
+    fi
     if [[ -z $(window_of "$name") ]]; then
       # 同じボットで一度に接続すると Discord に断られるので、間を空ける
       n=$((n + 1))
       id=$(tm new-window -d -P -F '#{window_id}' -t "$SESSION:" -n "$name" -c "$path" "$self" run-project "$name" "$path" $((n * 7))) &&
         [[ -n $id ]] || { log "$name: ウィンドウを作れませんでした"; continue; }
       tm set-option -w -t "$id" @project "$name"
+      tm set-option -w -t "$id" @path "$path"
     fi
   done <<<"$list"
   while IFS=$'\t' read -r id name; do
@@ -167,11 +285,11 @@ ensure_windows() {
 # 有効になるので、すぐ無効にする (--settings のほうが強いので、無効のままでもプロジェクトのセッションでは動く)
 register_plugin() {
   if ! jq -e --arg p "$PLUGIN" '.plugins[$p] // [] | any(.scope == "user")' "$HOME/.claude/plugins/installed_plugins.json" >/dev/null 2>&1; then
-    claude plugin install "$PLUGIN" --scope user </dev/null
+    claude plugin install "$PLUGIN" --scope user </dev/null 9>&-
   fi
   # 入れた直後に中断しても次の sync で直るよう、毎回確かめる
   if jq -e --arg p "$PLUGIN" '.enabledPlugins[$p] == true' "$HOME/.claude/settings.json" >/dev/null 2>&1; then
-    claude plugin disable "$PLUGIN" --scope user </dev/null
+    claude plugin disable "$PLUGIN" --scope user </dev/null 9>&-
   fi
 }
 
@@ -208,17 +326,143 @@ hub_args() {
 }
 
 project_args() {
-  local file=$STATE/projects/$NAME/session id
+  local file=$STATE/projects/$NAME/session id where
+  if [[ -f .git ]]; then
+    where="このディレクトリは作業用の git worktree なので、ファイルの変更はここで直接行う。"
+  else
+    where="同じディレクトリで別のセッションが作業していることがあるので、ファイルを変える作業は git worktree を .claude/worktrees/ の下に作り、その中で行う。"
+  fi
   [[ -s $file ]] || cat /proc/sys/kernel/random/uuid >"$file"
   id=$(<"$file")
   # プラグインはこの起動だけで有効にする (プロジェクトの中に設定を置くと、普段のセッションでもボットが動く)
   args+=(--settings "{\"enabledPlugins\":{\"$PLUGIN\":true}}")
-  args+=(--append-system-prompt "このセッションは Discord のチャンネル「$NAME」から使われている。相手はスマホで読んでいるので、返事は短くまとめる。進み具合を聞かれたら、git と gh (Issue、PR、CI) で今の状態を確かめてから答える。同じディレクトリで別のセッションが作業していることがあるので、ファイルを変える作業は git worktree を作ってその中で行う。")
+  args+=(--append-system-prompt "このセッションは Discord のチャンネル「$NAME」から使われている。相手はスマホで読んでいるので、返事は短くまとめる。進み具合を聞かれたら、git と gh (Issue、PR、CI) で今の状態を確かめてから答える。$where")
   # 許可の確認は Discord に出せないので、Discord とのやりとりの道具は先に許可しておく
   local t=mcp__plugin_discord_discord__
   args+=(--allowedTools "${t}reply,${t}react,${t}edit_message,${t}fetch_messages,${t}download_attachment")
   # 手で開いたセッションと混ざらないよう、--continue (そのディレクトリの最後の会話) ではなく専用の ID で続ける
   if has_transcript "$id"; then args+=(--resume "$id"); else args+=(--session-id "$id"); fi
+}
+
+# 同時に 1 つだけ反映する (timer と手動の sync が、同じチャンネルやウィンドウを二重に作らないように)
+lock() {
+  mkdir -p "$STATE"
+  exec 9>"$STATE/lock"
+  flock -w 60 9
+}
+
+# 反映する内容: 対象、ディレクトリがあるか、話しかけてよい人
+state_of() {
+  local name path
+  while IFS=$'\t' read -r name path; do
+    [[ -n $name ]] || continue
+    if [[ -d $path ]]; then echo "$name $path"; else echo "$name $path (無い)"; fi
+  done <<<"$1"
+  echo "owners: $(owners || true)"
+}
+
+# do_sync <projects の出力>: チャンネルとウィンドウを合わせる。途中で失敗したら終了する
+do_sync() {
+  local list=$1 guild guilds remote category archive name path id tmp
+  # あるチャンネルの親のカテゴリ
+  parent_of() { jq -r --arg i "$1" 'map(select(.id == $i)) | .[0].parent_id // empty' <<<"$remote"; }
+  if [[ -z $list ]]; then
+    if running; then ensure_windows ""; fi
+    echo "対象のプロジェクトはありません (足すには agent-devkit-chat add <パス>)"
+    if [[ $(jq length "$CHANNELS" 2>/dev/null || echo 0) == 0 ]]; then
+      state_of "" >"$SYNCED"
+      return 0
+    fi
+  fi
+  if ! owners >/dev/null; then
+    if running; then ensure_windows ""; fi # 登録を外された人を、受け付け続けない
+    echo "話しかけてよい人が登録されていません。先に DM でペアリングしてください (README)" >&2
+    exit 1
+  fi
+
+  guild=$(config | jq -r '.discord_guild // empty')
+  if [[ -z $guild ]]; then
+    guilds=$(discord GET /users/@me/guilds)
+    if [[ $(jq length <<<"$guilds") != 1 ]]; then
+      echo "ボットの入っているサーバーが 1 つではありません。$PROJECTS_TOML の先頭に discord_guild = \"<ID>\" を書いてください" >&2
+      jq -r '.[] | "  \(.id)  \(.name)"' <<<"$guilds" >&2
+      exit 1
+    fi
+    guild=$(jq -r '.[0].id' <<<"$guilds")
+  fi
+  remote=$(discord GET "/guilds/$guild/channels")
+  category=$(jq -r --arg n "$CATEGORY" 'map(select(.type == 4 and .name == $n)) | .[0].id // empty' <<<"$remote")
+  if [[ -z $category ]]; then
+    category=$(create_channel "$guild" "$(jq -n --arg n "$CATEGORY" '{name: $n, type: 4}')" | jq -r .id)
+  fi
+
+  mkdir -p "$STATE"
+  [[ -s $CHANNELS ]] || echo '{}' >"$CHANNELS"
+  archive=$(jq -r --arg n "$ARCHIVE" 'map(select(.type == 4 and .name == $n)) | .[0].id // empty' <<<"$remote")
+  while IFS=$'\t' read -r name path; do
+    [[ -n $name ]] || continue
+    valid_name "$name" || { echo "飛ばします。名前が使えません: $name" >&2; continue; }
+    # 前に作ったチャンネルを ID で探し (名前を変えても追える)、無ければ同じカテゴリの同じ名前を使う
+    id=$(jq -r --arg i "$(channel_of "$name")" --arg n "$name" --arg p "$category" '
+      (map(select(.type == 0 and .id == $i)) + map(select(.type == 0 and .name == $n and .parent_id == $p)))
+      | .[0].id // empty' <<<"$remote")
+    if [[ -z $id ]]; then
+      id=$(create_channel "$guild" "$(jq -n --arg n "$name" --arg p "$category" '{name: $n, type: 0, parent_id: $p}')" </dev/null | jq -r .id)
+      echo "チャンネルを作りました: #$name"
+    elif [[ -n $archive && $(parent_of "$id") == "$archive" ]]; then
+      discord PATCH "/channels/$id" "$(jq -n --arg p "$category" '{parent_id: $p}')" </dev/null >/dev/null
+      echo "チャンネルを戻しました: #$name"
+    fi
+    tmp=$(mktemp "$CHANNELS.XXXXXX")
+    jq --arg n "$name" --arg i "$id" '.[$n] = $i' "$CHANNELS" >"$tmp" && mv -f "$tmp" "$CHANNELS"
+  done <<<"$list"
+
+  # 対象から外れたチャンネルは、履歴を残すため消さずに移す。利用者が別の場所へ動かしたものには触らない
+  while IFS=$'\t' read -r name id; do
+    [[ -n $name && $(parent_of "$id") == "$category" ]] || continue
+    if cut -f1 <<<"$list" | grep -qxF -- "$name"; then continue; fi
+    if [[ -z $archive ]]; then
+      archive=$(create_channel "$guild" "$(jq -n --arg n "$ARCHIVE" '{name: $n, type: 4}')" </dev/null | jq -r .id)
+    fi
+    # カテゴリには 50 個までしか入らない。移せなくても、ほかの反映は続ける
+    if discord PATCH "/channels/$id" "$(jq -n --arg p "$archive" '{parent_id: $p}')" </dev/null >/dev/null; then
+      echo "チャンネルを $ARCHIVE へ移しました: #$name"
+    else
+      log "$name: チャンネルを $ARCHIVE へ移せませんでした"
+    fi
+  done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' "$CHANNELS")
+  if [[ -s $STATE/over ]]; then
+    log "上限 (discord_max、既定 $MAX) を超えたので動かしません: $(paste -sd' ' "$STATE/over")"
+  fi
+
+  if [[ -n $list ]]; then register_plugin; fi
+
+  if running; then
+    ensure_windows "$list"
+    echo "反映しました。初めてのリポジトリは、ディレクトリの信頼の確認で止まります (agent-devkit-chat attach <名前> で承認)"
+  else
+    echo "チャンネルを用意しました。systemctl --user start agent-devkit-chat で動きます"
+  fi
+  state_of "$list" >"$SYNCED"
+}
+
+# フォルダの信頼の確認で止まっているものを、そのチャンネルに 1 回だけ知らせる (承認は本人が PC で行う)
+notify_trust() {
+  local name path dir id screen
+  while IFS=$'\t' read -r name path; do
+    dir=$STATE/projects/$name
+    [[ -n $name && -s $dir/session && ! -e $dir/trust-notified ]] || continue
+    # 会話の記録があれば承認は済んでいる (会話に同じ文が出ても間違えない)
+    if has_transcript "$(<"$dir/session")"; then continue; fi
+    id=$(window_of "$name")
+    [[ -n $id ]] || continue
+    screen=$(tm capture-pane -p -t "$id")
+    [[ $screen == *"Accessing workspace:"* && $screen == *"trust this folder"* ]] || continue
+    if discord POST "/channels/$(channel_of "$name")/messages" "$(jq -n --arg n "$name" '{content:
+      "フォルダの承認を待っています。PC で次を実行し、フォルダの中身を確かめてから「Yes, I trust this folder」を選ぶと、ここで話せるようになります。\n```\nagent-devkit-chat attach \($n)\n```"}')" </dev/null >/dev/null; then
+      touch "$dir/trust-notified"
+    fi
+  done <<<"$1"
 }
 
 case "${1:-status}" in
@@ -253,6 +497,8 @@ case "${1:-status}" in
     tm set-option -w -t "$id" @project hub
     # 全体の窓口だけが終わったとき (Ctrl-b x など) は、サーバーごと終えて systemd に起動し直させる
     tm set-hook -g window-unlinked "run-shell -b '$self heal'"
+    rm -f "$SYNCED" # 次の watch で、チャンネルも含めて合わせ直す
+    lock || log "ほかの sync が終わりません"
     # プロジェクトの一覧が壊れていても、全体の窓口は動かす
     if list=$(projects); then
       ensure_windows "$list" || log "プロジェクトのウィンドウを作れませんでした"
@@ -281,58 +527,17 @@ case "${1:-status}" in
     ;;
   sync)
     [[ -s $TOKEN_FILE ]] || { echo "トークンが未設定です (agent-devkit-chat setup)" >&2; exit 1; }
+    lock || { echo "ほかの sync が終わりません" >&2; exit 1; }
     list=$(projects)
-    if [[ -z $list ]]; then
-      if running; then ensure_windows ""; fi
-      echo "対象のプロジェクトはありません (足すには agent-devkit-chat add <パス>)"
-      exit 0
-    fi
-    if ! owners >/dev/null; then
-      if running; then ensure_windows ""; fi # 登録を外された人を、受け付け続けない
-      echo "話しかけてよい人が登録されていません。先に DM でペアリングしてください (README)" >&2
-      exit 1
-    fi
-
-    guild=$(yq -p toml -o json "$PROJECTS_TOML" | jq -r '.discord_guild // empty')
-    if [[ -z $guild ]]; then
-      guilds=$(discord GET /users/@me/guilds)
-      if [[ $(jq length <<<"$guilds") != 1 ]]; then
-        echo "ボットの入っているサーバーが 1 つではありません。$PROJECTS_TOML の先頭に discord_guild = \"<ID>\" を書いてください" >&2
-        jq -r '.[] | "  \(.id)  \(.name)"' <<<"$guilds" >&2
-        exit 1
-      fi
-      guild=$(jq -r '.[0].id' <<<"$guilds")
-    fi
-    remote=$(discord GET "/guilds/$guild/channels")
-    category=$(jq -r --arg n "$CATEGORY" 'map(select(.type == 4 and .name == $n)) | .[0].id // empty' <<<"$remote")
-    if [[ -z $category ]]; then
-      category=$(create_channel "$guild" "$(jq -n --arg n "$CATEGORY" '{name: $n, type: 4}')" | jq -r .id)
-    fi
-
-    mkdir -p "$STATE"
-    [[ -s $CHANNELS ]] || echo '{}' >"$CHANNELS"
-    while IFS=$'\t' read -r name path; do
-      valid_name "$name" || { echo "飛ばします。名前が使えません: $name" >&2; continue; }
-      # 前に作ったチャンネルを ID で探し (名前を変えても追える)、無ければ同じカテゴリの同じ名前を使う
-      id=$(jq -r --arg i "$(channel_of "$name")" --arg n "$name" --arg p "$category" '
-        (map(select(.type == 0 and .id == $i)) + map(select(.type == 0 and .name == $n and .parent_id == $p)))
-        | .[0].id // empty' <<<"$remote")
-      if [[ -z $id ]]; then
-        id=$(create_channel "$guild" "$(jq -n --arg n "$name" --arg p "$category" '{name: $n, type: 0, parent_id: $p}')" </dev/null | jq -r .id)
-        echo "チャンネルを作りました: #$name"
-      fi
-      tmp=$(mktemp "$CHANNELS.XXXXXX")
-      jq --arg n "$name" --arg i "$id" '.[$n] = $i' "$CHANNELS" >"$tmp" && mv -f "$tmp" "$CHANNELS"
-    done <<<"$list"
-
-    register_plugin
-
-    if running; then
-      ensure_windows "$list"
-      echo "反映しました。初めてのプロジェクトは、ディレクトリの信頼の確認で止まります (agent-devkit-chat attach <名前> で承認)"
-    else
-      echo "チャンネルを用意しました。systemctl --user start agent-devkit-chat で動きます"
-    fi
+    do_sync "$list"
+    ;;
+  watch)
+    # systemd の timer から 1 分おきに動く。リポジトリや worktree が増減したときだけ反映する
+    running && [[ -s $TOKEN_FILE ]] || exit 0
+    lock || exit 0
+    list=$(projects)
+    if [[ $(state_of "$list") != "$(cat "$SYNCED" 2>/dev/null)" ]]; then do_sync "$list"; fi
+    notify_trust "$list"
     ;;
   run-project)
     set +e
@@ -382,6 +587,7 @@ case "${1:-status}" in
     if running; then
       echo "running ($DIR)"
       tm list-windows -t "$SESSION" -F '#{@project} #{pane_current_path}' | sed -n 's/^\([^ ]\{1,\}\) /  #\1  /p'
+      if [[ -s $STATE/over ]]; then echo "上限を超えたので動かしていないもの: $(paste -sd' ' "$STATE/over")"; fi
     else
       echo "stopped"
       exit 3

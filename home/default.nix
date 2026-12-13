@@ -60,7 +60,7 @@ let
   '';
   agent-devkit-chat = pkgs.writeShellApplication {
     name = "agent-devkit-chat";
-    runtimeInputs = [ pkgs.tmux pkgs.bun pkgs.coreutils pkgs.gnused pkgs.getent pkgs.util-linux pkgs.jq pkgs.yq-go pkgs.curl pkgs.gnugrep pkgs.gawk ];
+    runtimeInputs = [ pkgs.tmux pkgs.bun pkgs.coreutils pkgs.gnused pkgs.getent pkgs.util-linux pkgs.jq pkgs.yq-go pkgs.curl pkgs.gnugrep pkgs.gawk pkgs.git ];
     text = "export AGENT_DEVKIT_CHAT_TMUX_CONF=${agent-devkit-chat-tmux-conf}\n" + builtins.readFile ../bin/chat;
   };
 in
@@ -156,6 +156,30 @@ in
       RestartSec = 30;
     };
     Install.WantedBy = [ "default.target" ];
+  };
+
+  # リポジトリや worktree の増減を 1 分おきに調べ、Discord のチャンネルに反映する (projects.toml の discord_auto)
+  systemd.user.services.agent-devkit-chat-watch = {
+    Unit = {
+      Description = "Keep Discord channels in step with local repositories (agent-devkit)";
+      ConditionPathExists = "%h/.claude/channels/discord/.env";
+    };
+    Service = {
+      Type = "oneshot";
+      ExecStart = "${agent-devkit-chat}/bin/agent-devkit-chat watch";
+      TimeoutStartSec = 300;
+      # 1 分ごとの「開始」「終了」で journal を埋めない。スクリプトの出力は残す
+      SyslogLevel = "notice";
+      LogLevelMax = "notice";
+    };
+  };
+  systemd.user.timers.agent-devkit-chat-watch = {
+    Unit.Description = "Check local repositories every minute (agent-devkit)";
+    Timer = {
+      OnCalendar = "minutely";
+      AccuracySec = "10s";
+    };
+    Install.WantedBy = [ "timers.target" ];
   };
 
   # .bashrc から読み込むもの (install.sh が 1 行だけ足す)

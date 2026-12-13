@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bin/chat のテスト (設計書 §1)。Discord の API と claude を偽物に替え、専用の tmux サーバーで動かす
-#   bash tests/chat.sh     (jq、yq-go、tmux、gawk が PATH に要る)
+#   bash tests/chat.sh     (jq、yq-go、tmux、gawk、git が PATH に要る)
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 W=$(mktemp -d)
@@ -34,6 +34,9 @@ if [[ $1 == plugin ]]; then # 本物と同じく、入れると普段のセッ�
   exit 0
 fi
 jq -nc --arg s "${DISCORD_STATE_DIR:-}" --arg d "$PWD" '{state: $s, cwd: $d, args: $ARGS.positional}' --args -- "$@" >>"$HOME/claude.jsonl"
+if [[ $PWD == "$(cat "$HOME/untrusted" 2>/dev/null)" ]]; then
+  printf 'Accessing workspace:\n%s\n> No, exit\n  Yes, I trust this folder\n' "$PWD"
+fi
 exec sleep 300
 EOF
 : >"$HOME/claude.jsonl"
@@ -68,6 +71,11 @@ case "$method $url" in
     jq -c --argjson b "$body" --arg i "$id" '. + [$b + {id: $i}]' "$HOME/remote.json" >"$HOME/r.tmp"
     mv "$HOME/r.tmp" "$HOME/remote.json"
     jq -c '.[-1]' "$HOME/remote.json"; printf '\n201' ;;
+  "PATCH "*/channels/*)
+    jq -c --argjson b "$body" --arg i "${url##*/}" 'map(if .id == $i then . + $b else . end)' "$HOME/remote.json" >"$HOME/r.tmp"
+    mv "$HOME/r.tmp" "$HOME/remote.json"
+    printf '{}\n200' ;;
+  "POST "*/messages) echo "$url $body" >>"$HOME/messages"; printf '{}\n200' ;;
   *) printf '{"message":"unexpected"}\n404' ;;
 esac
 EOF
@@ -81,6 +89,9 @@ rc() { "$@" >"$W/out" 2>&1 && echo 0 || echo $?; }
 wins() { tmux -L agent-devkit-chat list-windows -t chat -F '#{@project}' | grep . | sort | paste -sd, || true; }
 calls() { jq -rs "$1" "$HOME/claude.jsonl"; }
 wait_calls() { local _; for _ in $(seq 100); do [[ $(wc -l <"$HOME/claude.jsonl" 2>/dev/null || echo 0) -ge $1 ]] && return 0; command sleep 0.1; done; }
+under() { # カテゴリの中のチャンネル
+  jq -r --arg c "$1" '(map(select(.type == 4 and .name == $c))[0].id) as $i | [.[] | select(.parent_id == $i) | .name] | sort | join(" ")' "$HOME/remote.json"
+}
 start() { AGENT_DEVKIT_CHAT_UNIT=1 "$CHAT" start; }
 
 # 一覧
@@ -122,6 +133,7 @@ eq "2 回目の sync では作らない" 3 "$(jq length "$HOME/remote.json")"
 jq '.[1].name = "renamed"' "$HOME/remote.json" >"$W/t" && mv "$W/t" "$HOME/remote.json"
 "$CHAT" sync >/dev/null
 eq "名前を変えたチャンネルも ID で追う" 3 "$(jq length "$HOME/remote.json")"
+jq '.[1].name = "alpha"' "$HOME/remote.json" >"$W/t" && mv "$W/t" "$HOME/remote.json"
 eq "トークンを curl の引数に出さない" 0 "$(grep -c secret-token "$HOME/curl.args" || true)"
 
 # 起動
@@ -184,6 +196,92 @@ sed -i 's/discord = true/discord = false/' "$TOML"
 eq "最後の 1 つを外しても sync は成功し" 0 "$(rc "$CHAT" sync)"
 eq "全部止まる" hub "$(wins)"
 
+eq "外したチャンネルは消さずに archive へ移す" "alpha beta gamma" "$(under archive)"
+
+# 自動で見つける
+g() { git -c user.name=t -c user.email=t@example.com -c init.defaultBranch=main -c commit.gpgsign=false "$@"; }
+repo() { g init -q "$1" && g -C "$1" commit -q --allow-empty -m x; }
+repo "$HOME/src/My App"
+repo "$HOME/src/secret"
+g -C "$HOME/src/secret" worktree add -q -b s "$HOME/src/secret-s"
+mkdir -p "$HOME/src/plain"
+{
+  printf 'discord_auto = ["~/src"]\n'
+  cat "$TOML"
+  printf '\n[[project]]\nname = "secret"\npath = "~/src/secret"\ndiscord = false\n'
+} >"$W/t" && mv "$W/t" "$TOML"
+eq "watch" 0 "$(rc "$CHAT" watch)"
+eq "リポジトリを見つける (git でないもの、false のものとその worktree は除く)" hub,my-app "$(wins)"
+eq "チャンネルもできる" my-app "$(under projects)"
+n=$(wc -l <"$HOME/curl.args")
+"$CHAT" watch >/dev/null
+eq "増減が無ければ API を呼ばない" "$n" "$(wc -l <"$HOME/curl.args")"
+
+M="$HOME/src/My App"
+g -C "$M" worktree add -q -b feat/Login "$HOME/src/login"
+g -C "$M" worktree add -q -b agent "$M/.claude/worktrees/agent"
+g -C "$M" worktree add -q -b tmp "$W/outside"
+g -C "$M" worktree add -q --detach "$HOME/src/detached"
+"$CHAT" watch >/dev/null
+eq "worktree は <リポジトリ>-<ブランチ>。一時的なものは除く" hub,my-app,my-app-feat-login "$(wins)"
+wait_calls 1
+g -C "$HOME/src/login" switch -q -c other
+"$CHAT" watch >/dev/null
+eq "ブランチを切り替えても名前を変えない" hub,my-app,my-app-feat-login "$(wins)"
+g -C "$HOME/src/login" switch -q --detach
+"$CHAT" watch >/dev/null
+eq "rebase などでブランチが外れても止めない" hub,my-app,my-app-feat-login "$(wins)"
+
+# 同じ名前になるもの
+repo "$HOME/src/my-app"
+"$CHAT" watch >/dev/null
+eq "名前が重なれば別の名前にする" 1 "$(wins | grep -cE '^hub,my-app,my-app-[0-9a-f]{6},my-app-feat-login$')"
+rm -rf "$HOME/src/my-app"
+"$CHAT" watch >/dev/null
+
+# 消したとき
+g -C "$M" worktree remove --force "$HOME/src/login"
+"$CHAT" watch >/dev/null
+eq "worktree を消すと止まる" hub,my-app "$(wins)"
+eq "チャンネルは archive へ移る" 1 "$(under archive | grep -c my-app-feat-login)"
+g -C "$M" worktree add -q "$HOME/src/login2" feat/Login
+"$CHAT" watch >/dev/null
+eq "作り直すと、前のチャンネルが戻る" "my-app my-app-feat-login" "$(under projects)"
+eq "その場所で動く" "$HOME/src/login2" "$(tmux -L agent-devkit-chat show-options -wqv -t chat:my-app-feat-login @path)"
+
+# 上限。前から動いているものを残す
+sed -i '1i discord_max = 2' "$TOML"
+repo "$HOME/src/aaa"
+"$CHAT" watch >/dev/null
+eq "上限を超えた分は動かさず、前からのものを残す" hub,my-app,my-app-feat-login "$(wins)"
+eq "status に出す" 1 "$("$CHAT" status | grep -c '上限.*aaa')"
+
+# 場所ごと見えないとき
+mv "$HOME/src" "$HOME/src.gone"
+eq "ディレクトリごと見えなければ失敗し" 1 "$(rc "$CHAT" watch)"
+eq "何も止めない" hub,my-app,my-app-feat-login "$(wins)"
+mv "$HOME/src.gone" "$HOME/src"
+
+# 信頼の確認で止まっているとき
+sed -i 's/^discord_max = 2/discord_max = 9/' "$TOML"
+echo "$HOME/src/aaa" >"$HOME/untrusted"
+"$CHAT" watch >/dev/null
+for _ in $(seq 50); do tmux -L agent-devkit-chat capture-pane -p -t chat:aaa | grep -q 'trust this' && break; command sleep 0.1; done
+"$CHAT" watch >/dev/null
+"$CHAT" watch >/dev/null
+eq "承認を待っていることを、そのチャンネルに 1 回だけ知らせる" 1 "$(grep -c 'attach aaa' "$HOME/messages")"
+eq "ほかのチャンネルには出さない" 1 "$(grep -c "/messages" "$HOME/messages")"
+
+# 話しかけてよい人の変更は、watch が反映する
+echo '{"dmPolicy":"allowlist","allowFrom":["44"]}' >"$HUB/access.json"
+"$CHAT" watch >/dev/null
+eq "登録の変更も watch が反映する" '["44"]' "$(jq -c '.groups[].allowFrom' "$ST/projects/my-app/discord/access.json")"
+echo '{"allowFrom":{"a":1}}' >"$HUB/access.json"
+eq "登録の形が壊れていれば止める" "1 hub" "$(rc "$CHAT" watch) $(wins)"
+echo '{"dmPolicy":"allowlist","allowFrom":["42"]}' >"$HUB/access.json"
+sed -i '/^discord_auto/d; /^discord_max/d; /"secret"/,$d' "$TOML"
+sed -i '$d' "$TOML" # 最後に残る [[project]]
+
 # 全体の窓口だけが終わったとき
 sed -i 's/discord = false/discord = true/' "$TOML"
 "$CHAT" sync >/dev/null
@@ -196,6 +294,7 @@ eq "サーバーごと終わる (systemd が起動し直す)" stopped "$("$CHAT"
 echo '[[[broken' >"$TOML"
 start
 eq "一覧が壊れていても全体の窓口は動く" 0 "$(rc "$CHAT" status)"
+eq "watch は失敗し、何も変えない" "1 hub" "$(rc "$CHAT" watch) $(wins)"
 
 echo "---"
 echo "ok: $pass, NG: $fail"

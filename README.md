@@ -75,12 +75,36 @@ DM は全体の窓口になる。これとは別に、プロジェクトごと�
 3. **最初の 1 回だけ:** `agent-devkit-chat attach <プロジェクト>` で中に入り、ディレクトリの信頼を承認する。
 4. チャンネルで、ふつうに話しかける（メンションは要らない）。
 
-- **外す:** 一覧の `discord` を `false` にして `sync` する。Claude は止まり、チャンネルは残る。
+- **外す:** 一覧の `discord` を `false` にして `sync` する。Claude は止まり、チャンネルは履歴ごと `archive` カテゴリへ移る。
 - **会話をやり直す:** `~/.local/state/agent-devkit/chat/projects/<名前>/session` を消し、サービスを起動し直す。`/clear` でもその場では消えるが、起動し直すと前の会話に戻る。
-- **話しかけてよい人を変えたとき:** `/discord:access` で変えたあと、`sync` する。しないと、次にサービスを起動し直すまで、プロジェクトのチャンネルは前の登録のまま受け付ける。
+- **話しかけてよい人を変えたとき:** `/discord:access` で変えると、1 分ほどでプロジェクトのチャンネルにも反映される（すぐ反映するなら `sync`）。
 - **許可の確認:** プロジェクトの Claude が許可を求めたときは、Discord には出ない（公式プラグインの許可のボタンは DM にしか送られず、DM は全体の窓口だけが受けるため）。返事が来ないときは `agent-devkit-chat attach <プロジェクト>` で確かめる。
 - **全体の窓口の許可のボタン:** プロジェクトの Claude も同じボットで接続しているので、DM のボタンを押すと「Not authorized.」と出て、「See more」の詳細が見られないことがある。Allow / Deny は全体の窓口に届く。詳細が見られないときは、`agent-devkit-chat attach` で内容を見てから答える。
 - **チャンネルを見られる人:** サーバーに他の人がいれば、その人もチャンネルの会話を読める（話しかけても受け付けない）。自分だけのサーバーで使う。
+
+#### リポジトリや worktree を足したら、自動でチャンネルを作る
+
+`projects.toml` の先頭（最初の `[[project]]` より前）に、探す場所を書く。
+
+```toml
+discord_auto = ["~/src"]
+# discord_max = 10   # 同時に動かす数の上限 (既定 10)
+
+# 自動でも対象にしないもの (worktree も含む)
+[[project]]
+name = "client-work"
+path = "~/src/client-work"
+discord = false
+```
+
+1 分おきに調べ（`agent-devkit-chat-watch.timer`）、増減があったときだけ反映する。
+
+- **対象:** 書いた場所の直下にある git リポジトリと、その `git worktree`（置き場所はホームディレクトリの中ならどこでもよい）。worktree のチャンネル名は `<リポジトリ>-<ブランチ>`。ブランチを切り替えても、最初に決めた名前のまま。
+- **対象にしないもの:** 隠しディレクトリの中（`.claude/worktrees/` など）、ホームディレクトリの外（`/tmp` など）、ブランチの無い（detached の）worktree。エージェントが一時的に作る worktree のたびに Claude が増えるのを防ぐ。
+- **会話を Discord に通したくないもの:** 探す場所に置く前に `discord = false` を書く。仕事や他の人のリポジトリは、探さない場所に置くほうが確実。
+- **最初の承認:** 新しいリポジトリは、フォルダの信頼の承認が 1 回要る。待っている間は、そのチャンネルに知らせが出る。worktree は元のリポジトリの承認を引き継ぐ。
+- **消したとき:** Claude が止まり、チャンネルは `archive` カテゴリへ移る。同じ名前で作り直すと、チャンネルも会話も戻る。
+- **上限:** Claude を 1 つずつ常駐させるので、数に上限を付けている。超えた分は動かさず、`agent-devkit-chat status` に出る。
 
 **動き**
 - **起動と再起動:** systemd のユーザーサービス `agent-devkit-chat` が、専用の tmux サーバーの中で `claude --channels plugin:discord@claude-plugins-official` を動かす。claude が終わったら起動し直す。5 分もたずに終わるのが続くときは、待ち時間を最大 30 分まで延ばす（journal に `agent-devkit-chat` として出る）。
