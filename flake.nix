@@ -37,7 +37,7 @@
       checks.${system} = {
         shellcheck = pkgs.runCommand "shellcheck" { } ''
           export LANG=C.UTF-8 LOCALE_ARCHIVE=${pkgs.glibcLocales}/lib/locale/locale-archive
-          ${pkgs.shellcheck}/bin/shellcheck -S warning ${./hooks/notify} ${./hooks/discord-send} ${./hooks/verify-gate} ${./hooks/hud-event} ${./bin/chat} ${./bin/hud} ${./bin/statusline} ${./install.sh}
+          ${pkgs.shellcheck}/bin/shellcheck -S warning ${./hooks/notify} ${./hooks/discord-send} ${./hooks/verify-gate} ${./hooks/hud-event} ${./bin/chat} ${./bin/hud} ${./bin/statusline} ${./bin/otel-headers} ${./install.sh}
           touch $out
         '';
 
@@ -76,7 +76,7 @@
               ];
             }
             ''
-              cp -r ${./hooks} hooks && cp -r ${./bin} bin && cp -r ${./tests} tests
+              cp -r ${./hooks} hooks && cp -r ${./bin} bin && cp -r ${./tests} tests && cp ${./install.sh} install.sh
               bash tests/hud.sh
               touch $out
             '';
@@ -92,7 +92,7 @@
             }
             ''
               cp -r ${./dashboard} dashboard && cp -r ${./tests} tests
-              python -B -m unittest -v tests/test_dashboard.py
+              python -B -m unittest -v tests/test_dashboard.py tests/test_ingest.py
               node --check dashboard/static/app.js
               touch $out
             '';

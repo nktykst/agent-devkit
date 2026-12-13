@@ -99,6 +99,82 @@ function agents(d) {
   });
 }
 
+const compact = new Intl.NumberFormat("ja-JP", { notation: "compact", maximumFractionDigits: 1 });
+const money = (v) => (v > 0 && v < 0.01 ? "$0.01 未満" : `$${v.toFixed(2)}`);
+const SOURCE = { main: "メイン", subagent: "サブエージェント", auxiliary: "補助" };
+const PERIODS = { 1: "今日", 7: "7 日", 30: "30 日" };
+let period = "7"; // 選んだ期間と日は、描き直しても覚えておく
+let picked = null;
+
+const tokensOf = (t) => `入力 ${compact.format(t.input)} · 出力 ${compact.format(t.output)} · キャッシュ読み ${compact.format(t.cacheRead)} · 書き ${compact.format(t.cacheCreation)}`;
+const shortDay = (d) => `${Number(d.slice(5, 7))}/${Number(d.slice(8))}`;
+
+function breakdown(title, rows, label = (n) => n) {
+  const max = Math.max(...rows.map((r) => r.cost), 0);
+  return el("div", {}, el("h4", { textContent: title }), el("ul", { className: "bars" }, ...rows.map((r) => {
+    const bar = el("i");
+    bar.style.width = `${max ? (r.cost / max) * 100 : 0}%`; // CSP は属性の style を止めるが、ここは通る
+    return el("li", { title: tokensOf(r) }, el("span", { textContent: label(r.name) }), el("b", { textContent: money(r.cost) }), bar);
+  })));
+}
+
+function chart(days, redraw) {
+  const max = Math.max(...days.map((d) => d.cost), 0);
+  const day = days.find((d) => d.name === picked) || days.at(-1);
+  const cols = days.map((d) => {
+    const bar = el("i");
+    bar.style.height = `${max ? (d.cost / max) * 100 : 0}%`;
+    const b = el("button", { type: "button", id: `day-${d.name}`, title: `${shortDay(d.name)} ${money(d.cost)}` }, bar);
+    b.setAttribute("aria-label", `${shortDay(d.name)} ${money(d.cost)}`);
+    b.setAttribute("aria-pressed", d === day);
+    b.onclick = () => { picked = d.name; redraw(); $(`day-${d.name}`).focus(); };
+    return b;
+  });
+  return el("div", {},
+    el("h4", { textContent: "日ごとのコスト (14 日)" }),
+    el("div", { className: "days" }, ...cols),
+    el("p", { className: "axis meta" }, el("span", { textContent: shortDay(days[0].name) }), el("span", { textContent: "今日" })),
+    el("p", { className: "picked" }, el("b", { textContent: `${shortDay(day.name)} ${money(day.cost)}` }), el("span", { className: "meta", textContent: tokensOf(day) })));
+}
+
+let tokensJson;
+function tokens(t, force) {
+  const json = JSON.stringify(t);
+  if (json === tokensJson && !force) return;
+  tokensJson = json;
+  const box = $("tokens");
+  const note = (className, textContent) => box.replaceChildren(el("p", { className, textContent }));
+  if (!t) return note("empty", "まだ記録がありません");
+  if (t.loading) return note("empty", "取得中");
+  if (t.error) return note("error", t.error);
+  const redraw = () => tokens(t, true);
+  const p = t.periods[period];
+  const tabs = Object.entries(PERIODS).map(([k, label]) => {
+    const b = el("button", { type: "button", id: `period-${k}`, textContent: label });
+    b.setAttribute("aria-pressed", k === period);
+    b.onclick = () => { period = k; redraw(); $(`period-${k}`).focus(); };
+    return b;
+  });
+  const at = (s) => new Date(s * 1000).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  const gaps = t.gaps.map((g) => el("li", { textContent: g.end ? `${at(g.start)} 〜 ${at(g.end)}` : `${at(g.start)} から今まで (受け口が止まっています)` }));
+  const stopped = t.gaps.some((g) => !g.end);
+  const focus = box.contains(document.activeElement) ? document.activeElement.id : "";
+  box.replaceChildren(
+    el("div", { className: "tabs", role: "group", ariaLabel: "期間" }, ...tabs),
+    el("p", { className: "figure" }, el("b", { textContent: money(p.cost) }), el("span", { className: "meta", textContent: "API の定価での換算。定額プランの請求額ではありません" })),
+    el("p", { textContent: tokensOf(p) }),
+    el("div", { className: "cols" },
+      chart(t.days, redraw),
+      breakdown("プロジェクト", p.projects),
+      breakdown("モデル", p.models),
+      breakdown("メインとサブエージェント", p.sources, (n) => SOURCE[n] || n)),
+    details("days", "日ごとの数値", el("ul", {}, ...[...t.days].reverse().map((d) => el("li", {},
+      el("span", { textContent: `${shortDay(d.name)} ${money(d.cost)}` }), el("span", { className: "meta", textContent: tokensOf(d) }))))),
+    stopped ? el("p", { className: "error", textContent: "受け口が止まっています。今の分は記録されていません" }) : "",
+    gaps.length ? details("gaps", `記録が欠けた時間帯 (${gaps.length})`, el("ul", {}, ...gaps)) : "");
+  if (focus) $(focus)?.focus();
+}
+
 function verifyText(v, branch) {
   // 記録は worktree ごとなので、切り替える前のブランチの結果なら、そう書く
   const from = v.branch && v.branch !== branch ? ` [${v.branch}]` : "";
@@ -108,7 +184,7 @@ function verifyText(v, branch) {
 }
 
 function details(key, title, ...children) {
-  const d = el("details", { open: opened.has(key) }, el("summary", { textContent: title }), ...children);
+  const d = el("details", { open: opened.has(key) }, el("summary", { id: `sum-${key}`, textContent: title }), ...children);
   d.addEventListener("toggle", () => (d.open ? opened.add(key) : opened.delete(key)));
   return d;
 }
@@ -179,6 +255,7 @@ function render(d) {
   headline(d);
   usage(d.usage);
   agents(d);
+  tokens(d.tokens);
   projects(d);
 }
 
