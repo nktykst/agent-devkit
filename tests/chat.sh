@@ -317,10 +317,17 @@ cp "$W/ref" "$L"
 g init -q "$HOME" # 上の階層もリポジトリ
 cp "$M/.git/HEAD" "$W/ref"
 : >"$M/.git/HEAD"
-"$CHAT" watch >/dev/null 2>&1
-eq "上の階層のリポジトリと取り違えない" hub,my-app,my-app-feat-login "$(wins)"
+eq "上の階層のリポジトリと取り違えない" "0 1 hub,my-app,my-app-feat-login" "$(rc "$CHAT" watch) $(grep -c 'git が失敗しました.*My App' "$W/out") $(wins)"
 cp "$W/ref" "$M/.git/HEAD"
 rm -rf "$HOME/.git"
+
+cp "$ST/auto.json" "$W/auto"
+mv "$M/.git/worktrees/login2" "$W/admin"
+"$CHAT" watch >/dev/null 2>&1
+eq "管理情報の消えた worktree は外す" 0 "$(wins | grep -c feat-login)"
+mv "$W/admin" "$M/.git/worktrees/login2"
+cp "$W/auto" "$ST/auto.json" # 名前と順番を元に戻す
+"$CHAT" watch >/dev/null
 
 # 一覧が空に見えるとき
 cp "$TOML" "$W/toml"

@@ -114,6 +114,7 @@ git_dir_of() {
   [[ -f $1/.git ]] && IFS= read -r line <"$1/.git" && [[ $line == "gitdir: "*/worktrees/* ]] || return 1
   line=${line#gitdir: }
   [[ $line == /* ]] || line=$1/$line
+  [[ -d $line ]] || return 1 # 管理情報ごと消えている (prune したか、リポジトリを作り直した)
   realpath -m -- "${line%/worktrees/*}"
 }
 
@@ -347,7 +348,7 @@ ensure_windows() {
     [[ -d $path ]] || { log "$name: ディレクトリがありません: $path"; continue; }
     rc=0
     may_run "$name" "$path" || rc=$?
-    if ((rc == 2)); then log "$name: コミットを確かめられないので動かしません (git の失敗か、まだコミットが無い): $path"; fi
+    if ((rc == 2)); then log "$name: コミットを確かめられないので動かしません (git の失敗か、まだコミットが無い。中身を確かめたら agent-devkit-chat allow $name): $path"; fi
     ((rc == 0)) || continue # 1 のときは notify_waiting が知らせる
     # 起動のたびに今の登録から書き直す (外した人を、前の写しのまま受け付けない)
     write_access "$name" "$(channel_of "$name")" "$who" || { log "$name: ボットの状態を書けませんでした"; continue; }
