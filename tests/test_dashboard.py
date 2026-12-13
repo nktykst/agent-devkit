@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -133,6 +134,27 @@ class Projects(Base):
                 return
             time.sleep(0.1)
         self.fail("孫プロセスが残っている")
+
+    def test_preview(self):
+        r = self.repo()
+        d = self.w / "state/agent-devkit/preview"
+        d.mkdir()
+        file = d / f"{hashlib.sha256(str(r).encode()).hexdigest()[:12]}.json"
+
+        def shown():
+            info = asyncio.run(collect.project_info({"name": "x", "path": str(r)}))
+            return collect.public_project(info, None)["worktrees"][0]["preview"]
+
+        self.assertIsNone(shown())
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            port = s.getsockname()[1]
+            file.write_text(json.dumps({"url": "https://dev.example.ts.net:9101/", "port": port, "app_port": port, "root": "/secret"}))
+            self.assertEqual(shown(), {"url": "https://dev.example.ts.net:9101/", "running": True})
+        self.assertFalse(shown()["running"])
+        file.write_text("{")
+        self.assertIsNone(shown())
 
     def test_missing_repo(self):
         info = asyncio.run(collect.project_info({"name": "x", "path": str(self.w / "none")}))

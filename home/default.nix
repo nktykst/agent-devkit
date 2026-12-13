@@ -69,6 +69,13 @@ let
     runtimeInputs = [ pkgs.jq ];
     text = builtins.readFile ../bin/otel-headers;
   };
+  # 開発中の Web アプリを、tailnet の中のブラウザで開けるようにする (設計書 §3.2 の 5)。
+  # docker と tailscale は、ホストのものを使う (PATH は足すだけで、置き換えない)
+  agent-devkit-preview = pkgs.writeShellApplication {
+    name = "agent-devkit-preview";
+    runtimeInputs = [ pkgs.git pkgs.caddy ];
+    text = ''exec ${pkgs.python3}/bin/python -B ${../preview}/preview.py "$@"'';
+  };
   # Discord から話しかける Claude Code (Channels)。resurrect / continuum を読まない専用の tmux 設定で動かす
   agent-devkit-chat-tmux-conf = pkgs.writeText "agent-devkit-chat.tmux.conf" ''
     set -g mouse on
@@ -101,6 +108,7 @@ in
     agent-devkit-statusline
     agent-devkit-dashboard
     agent-devkit-otel-headers
+    agent-devkit-preview
     bun
     fzf
     neovim
@@ -201,6 +209,25 @@ in
     };
     Install.WantedBy = [ "default.target" ];
   };
+
+  # worktree が消えたプレビューを片付け、止まったものの公開をやめる
+  systemd.user.services.agent-devkit-preview-gc = {
+    Unit.Description = "Clean up previews of removed worktrees (agent-devkit)";
+    Service = {
+      Type = "oneshot";
+      ExecStart = "${agent-devkit-preview}/bin/agent-devkit-preview gc";
+      Environment = "PATH=/usr/local/bin:/usr/bin:/bin";
+    };
+  };
+  systemd.user.timers.agent-devkit-preview-gc = {
+    Unit.Description = "Clean up previews every 2 minutes (agent-devkit)";
+    Timer = {
+      OnStartupSec = "1min";
+      OnUnitActiveSec = "2min";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+  home.file.".claude/skills/preview/SKILL.md".source = ../skills/preview/SKILL.md;
 
   # リポジトリや worktree の増減を 1 分おきに調べ、Discord のチャンネルに反映する (projects.toml の discord_auto)
   systemd.user.services.agent-devkit-chat-watch = {
