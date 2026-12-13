@@ -7,7 +7,7 @@ W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 export HOME="$W" GIT_CONFIG_NOSYSTEM=1
 # フックの中から動かしても、呼び出し元のリポジトリに触らない
-unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_COMMON_DIR GIT_PREFIX XDG_CONFIG_HOME
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_COMMON_DIR GIT_PREFIX GIT_CONFIG_GLOBAL XDG_CONFIG_HOME
 git config --global user.name t
 git config --global user.email t@example.com
 git config --global init.defaultBranch main
@@ -37,6 +37,15 @@ git worktree add -q -b wt "$W/wt"
 
 eq "個人のパターンが無ければ、そのことを知らせて共通だけで検査する" "0 yes" "$(rc scripts/check-public.sh) $(has 共通パターンだけ)"
 mkdir local
+echo '# コメントだけ' >local/private-patterns.txt
+eq "パターンが 1 つも無いときも、そのことを知らせる" "0 yes" "$(rc scripts/check-public.sh) $(has 共通パターンだけ)"
+printf 'crlf-host\r\n' >local/private-patterns.txt
+echo crlf-host >note.txt
+git add note.txt
+eq "改行が CRLF でも効く" 1 "$(rc scripts/check-public.sh --staged)"
+echo clean >note.txt
+eq "作業ツリーで消しても、commit しようとしている内容で止まる" 1 "$(rc git commit -qm note)"
+git reset -q --hard
 printf '# コメント\n\nhimitsu-host\nlast-line' >local/private-patterns.txt # 最後の行に改行が無い
 
 commit() { # commit <場所> <内容>

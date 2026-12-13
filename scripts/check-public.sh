@@ -21,16 +21,18 @@ patterns=(
 main=$(git rev-parse --path-format=absolute --git-common-dir)
 main=${main%/*}
 private=()
+common=${#patterns[@]}
 for f in "$PWD/local/private-patterns.txt" "$main/local/private-patterns.txt"; do
   if [[ -f $f && $f != "${private[0]:-}" ]]; then private+=("$f"); fi
 done
 for f in "${private[@]}"; do
   while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
     [[ -z $line || $line == \#* ]] || patterns+=("$line")
   done <"$f"
 done
-if ((${#private[@]} == 0)); then
-  echo "注意: local/private-patterns.txt が無いので共通パターンだけで検査します" >&2
+if ((${#patterns[@]} == common)); then
+  echo "注意: local/private-patterns.txt が無いか空なので共通パターンだけで検査します" >&2
 fi
 
 args=(-n -I -i -E)
