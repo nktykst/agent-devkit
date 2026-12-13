@@ -142,7 +142,7 @@ main() {
     | if $state != "" and $newer then
         . + {state: $state, event: $event, tool: (if $tool != "" then $tool else null end), mono: $mono, at: $at}
       else . end
-    # SessionStart や UserPromptSubmit には入っていないので、前の値を残す。エフォートの無いモデルもある
+    # UserPromptSubmit などには入っていないので、前の値を残す。エフォートの無いモデルもある
     | if $model != "" and $newer then . + {model: $model, effort: $effort}
       # kill された後の再開では、別のモデルかもしれない (compact は作業の途中でも来る)
       elif $event == "SessionStart" and $source != "compact" and $newer then del(.model, .effort)
