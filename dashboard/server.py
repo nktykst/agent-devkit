@@ -53,6 +53,7 @@ class Hub:
         self.next_tokens = 0.0
         self.tokens: dict | None = None
         self.sessions: list[dict] = []
+        self.alive: set[str] = set()  # 動いているセッションの公開用の ID
         self.sessions_error: str | None = None
         self.opened = 0  # 見る人が 0 になるたびに進む
         self.fresh = False  # projects が、今回開いてから集めたものか
@@ -118,29 +119,26 @@ class Hub:
         # 同じパスなら hidden を優先
         return [*(p for p in self.listed or [] if p["hidden"]), *self.projects]
 
-    def alive(self) -> set[str]:
-        return {a["id"] for a in self.payload.get("agents", [])}
+    def shown(self) -> dict[str, str]:
+        hidden = {p["path"] for p in self.listed or [] if p["hidden"]}
+        return {p["path"]: p["name"] for p in self.projects if p["path"] not in hidden}
 
     async def refresh_sessions(self) -> None:
-        known = self.known()
         try:
-            self.sessions = await asyncio.to_thread(trace.recent, lambda repo: collect.locate(repo, known) if repo else None, self.alive())
+            self.sessions = await asyncio.to_thread(trace.recent, self.shown())
             self.sessions_error = None
         except sqlite3.Error as e:
             log.warning("セッションの記録を読めません: %s", e)
             self.sessions, self.sessions_error = [], "セッションの記録を読めません"
 
     async def trace(self, wanted: str) -> dict | None:
-        known = self.known()
+        shown, alive = self.shown(), wanted in self.alive
 
         def read() -> dict | None:
             events = trace.load(wanted)
             if not events:
                 return None
-            # 途中で別の場所へ移ったセッションは、一度でも見せない場所にいたら名前を出さない
-            places = {collect.locate(repo, known) if repo else None for repo in {e["repo"] for e in events}}
-            project = collect.locate(events[-1]["repo"], known) if None not in places else None
-            return trace.public(events, project, wanted in self.alive())
+            return trace.public(events, trace.project_of({e["repo"] for e in events}, events[-1]["repo"], shown), alive)
 
         return await asyncio.to_thread(read)
 
@@ -165,6 +163,7 @@ class Hub:
             self.next_tokens = now + TOKENS_EVERY
         try:
             agents, agents_error = await collect.agents(known), None
+            self.alive = {a["id"] for a in agents}  # 取れなかった回は、前の値のままにする
         except collect.CollectError as e:
             log.warning("エージェントの状態を取れません: %s", e)
             agents, agents_error = [], "エージェントの状態を取れません"
@@ -175,7 +174,7 @@ class Hub:
                 "agents": agents,
                 "agents_error": agents_error,
                 "usage": collect.usage(),
-                "sessions": self.sessions if self.fresh else [],
+                "sessions": [{**s, "alive": s["id"] in self.alive} for s in self.sessions] if self.fresh else [],
                 "sessions_error": self.sessions_error,
                 "tokens": self.tokens if self.fresh else {"loading": True},
                 "projects": [

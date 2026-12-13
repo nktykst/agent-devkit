@@ -6,6 +6,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_dashboard import Base, server  # noqa: E402
@@ -17,7 +18,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 def ev(at, event, tool="", use="", agent="", **kw):
     return {"session": "s", "at": at, "event": event, "tool": tool, "tool_use": use, "agent": agent,
-            "agent_type": "", "dur": None, "interrupted": 0, "repo": "/r", **kw}
+            "agent_type": "", "dur": None, "interrupted": 0, "source": "", "repo": "/r", **kw}
 
 
 def brief(turns):
@@ -54,6 +55,42 @@ class Build(unittest.TestCase):
         shown = trace.public(events, "p", True)["turns"][0]["items"]
         self.assertEqual([(i["name"], i["agent"]) for i in shown], [("Explore", 1), ("Read", 1), ("Grep", 1), ("Bash", 0)])
 
+    def test_out_of_order(self):
+        # 結果と許可の確認が、始まりより先に並ぶ
+        got = trace.build([ev(1, "UserPromptSubmit"), ev(2, "PostToolUse", "Bash", "a", dur=3), ev(2.01, "PreToolUse", "Bash", "a"),
+                           ev(3, "PermissionRequest", "Edit"), ev(3.01, "PreToolUse", "Edit", "b"), ev(9.01, "PostToolUse", "Edit", "b", dur=1000),
+                           ev(10, "PreToolUse", "Read", "c"), ev(11, "Stop"), ev(11.01, "PostToolUse", "Read", "c")], True)
+        self.assertEqual(brief(got), [("ok", [("Bash", "ok"), ("Edit", "ok"), ("Read", "ok")])])
+        bash, edit, _ = got[0]["items"]
+        self.assertAlmostEqual(bash["dur"], 0.003)
+        self.assertAlmostEqual(edit["wait"], 5.0)
+        # 古い許可の確認を、後の無関係なツールに付けない
+        late = trace.build([ev(1, "PermissionRequest", "Bash"), ev(5, "PreToolUse", "Bash", "a")], True)
+        self.assertEqual(brief(late)[0][1], [("Bash", "running")])
+
+    def test_escape_does_not_count_idle_time(self):
+        got = trace.build([ev(1, "UserPromptSubmit"), ev(10, "PreToolUse", "Bash", "a"), ev(7200, "UserPromptSubmit")], True)
+        self.assertEqual((got[0]["end"], got[0]["status"], got[0]["items"][0]["end"]), (10, "none", 10))
+
+    def test_resume_after_kill(self):
+        before = [ev(1, "UserPromptSubmit"), ev(2, "SubagentStart", agent="x", agent_type="Explore"), ev(3, "PreToolUse", "Read", "a", "x")]
+        got = trace.build([*before, ev(900, "SessionStart", source="resume"), ev(901, "UserPromptSubmit")], True)
+        self.assertEqual(brief(got), [("none", [("Explore", "none"), ("Read", "none")]), ("running", [])])
+        self.assertEqual({i["end"] for i in [got[0], *got[0]["items"]]}, {3})
+        compact = trace.build([*before, ev(900, "SessionStart", source="compact")], True)
+        self.assertEqual(brief(compact), [("running", [("Explore", "running"), ("Read", "running")])])
+        swapped = trace.build([ev(1, "UserPromptSubmit"), ev(1.01, "SessionStart", source="startup")], True)
+        self.assertEqual(brief(swapped), [("running", [])])
+
+    def test_continues_after_stop_hook(self):
+        got = trace.build([ev(1, "UserPromptSubmit"), ev(2, "Stop"), ev(5, "PreToolUse", "Edit", "a")], True)
+        self.assertEqual(brief(got), [("running", [("Edit", "running")])])
+
+    def test_background_agent_stays_in_its_turn(self):
+        got = trace.build([ev(1, "UserPromptSubmit"), ev(2, "SubagentStart", agent="x", agent_type="Explore"), ev(3, "Stop"),
+                           ev(4, "UserPromptSubmit"), ev(5, "PreToolUse", "Read", "a", "x")], True)
+        self.assertEqual(brief(got), [("ok", [("Explore", "running"), ("Read", "running")]), ("running", [])])
+
     def test_killed_and_resumed(self):
         events = [ev(1, "UserPromptSubmit"), ev(2, "PreToolUse", "Bash", "a")]
         self.assertEqual(brief(trace.build(events, True)), [("running", [("Bash", "running")])])
@@ -70,7 +107,10 @@ class Build(unittest.TestCase):
     def test_public(self):
         events = [ev(0, "UserPromptSubmit")] + [ev(i, "PreToolUse", f"t{i}", str(i)) for i in range(1, 400)]
         got = trace.public(events, None, True)
-        self.assertEqual((got["project"], got["omitted"], len(got["turns"][0]["items"])), ("その他", 99, trace.ITEMS))
+        self.assertEqual((got["project"], got["turns"][0]["omitted"], len(got["turns"][0]["items"])), ("その他", 99, trace.ITEMS))
+        # 全部省いた指示は、ツールを使わなかったように見えるので送らない
+        older = trace.public([ev(-9, "UserPromptSubmit"), ev(-8, "PreToolUse", "x", "x"), *events], "p", True)
+        self.assertEqual((len(older["turns"]), older["omitted"]), (1, 1))
         self.assertNotIn("t399", json.dumps(got))
         self.assertIn("t399", json.dumps(trace.public(events, "p", True)))
 
@@ -115,14 +155,9 @@ class Flow(Base):
             live, hid, moved = (trace.public_id(s) for s in ("live", "hid", "moved"))
             self.assertEqual(c.get(f"/trace/{live}").status_code, 503)  # まだ何を見せてよいかわからない
 
-            async def go():
-                await hub.refresh()
-                hub.next_tokens = 0
-                await hub.refresh()
-
-            c.portal.call(go)
+            c.portal.call(hub.refresh)
             got = {s["id"]: (s["project"], s["alive"]) for s in hub.payload["sessions"]}
-            self.assertEqual(got, {live: ("shown", True), hid: ("その他", False), moved: ("shown", False)})
+            self.assertEqual(got, {live: ("shown", True), hid: ("その他", False), moved: ("その他", False)})
             self.assertEqual(c.get(f"/trace/{live}").json()["turns"][0]["items"][0]["name"], "mcp__client__q")
             for sid in (hid, moved):
                 body = c.get(f"/trace/{sid}")
@@ -130,6 +165,46 @@ class Flow(Base):
                 self.assertNotIn("client", body.text)
             for bad in ("0" * 12, "x", "live"):
                 self.assertEqual(c.get(f"/trace/{bad}").status_code, 404)
+
+    def test_removed_repository_does_not_take_the_parent_name(self):
+        shown = {"/parent": "parent", "/b": "b"}
+        self.assertEqual(trace.project_of({"/parent", "/b"}, "/b", shown), "b")
+        self.assertIsNone(trace.project_of({"/parent/secret"}, "/parent/secret", shown))
+        self.assertIsNone(trace.project_of({"/parent", ""}, "/parent", shown))
+
+    def test_bad_lines_do_not_block(self):
+        r, now = self.repo(), time.time()
+        good = {"session": "s", "at": now, "event": "Stop", "cwd": str(r)}
+        self.spool({**good, "at": now - 1, "cwd": ["x"]}, {**good, "at": now - 2, "cwd": "/a\0b"}, {**good, "at": now - 3, "cwd": "/\ud800"},
+                   {**good, "at": now - 4, "tool": "\ud800\0"}, '{"session": "s", "event": "Stop", "at": 1' + "0" * 400 + "}", good)
+        self.take()
+        with usage_db.open_rw() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*), SUM(repo = ?) FROM events", (str(r),)).fetchone(), (5, 2))
+
+    def test_git_failure_is_retried(self):
+        r = self.repo()
+        wt = self.w / "wt"
+        self.git(r, "worktree", "add", "-q", "-b", "x", str(wt))
+        self.spool({"session": "s", "at": time.time(), "event": "Stop", "cwd": str(wt)})
+
+        async def go():
+            i = ingest.Ingest()
+            await i.take_events()
+            with mock.patch.object(ingest.collect, "git", side_effect=ingest.collect.CollectError):
+                await i.take_events()
+            await i.take_events()
+            i.db.close()
+
+        asyncio.run(go())
+        with usage_db.open_rw() as db:
+            self.assertEqual(db.execute("SELECT repo FROM events").fetchall(), [(str(r),)])
+
+    def test_old_events_expire_without_new_ones(self):
+        with usage_db.open_rw() as db:
+            trace.add(db, [tuple({**ev(time.time() - 20 * 86400, "Stop")}[c] for c in trace.COLUMNS)])
+        self.take(1)
+        with usage_db.open_rw() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone(), (0,))
 
     def test_late_writer_is_not_lost(self):
         r = self.repo()

@@ -91,13 +91,19 @@ def parse_event(line: str) -> dict | None:
         session, event = e["session"], e["event"]
         dur = None if e.get("dur") is None else float(e["dur"])
         ok = SESSION_ID.fullmatch(session) and event in EVENTS and math.isfinite(at)
-    except (ValueError, KeyError, TypeError, RecursionError):
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
         return None
     if not ok:
         return None
-    text = {k: str(e.get(k) or "")[:200] for k in ("tool", "tool_use", "agent", "agent_type")}
+    # データベースに入らない文字 (単独のサロゲート、NUL) を除く
+    text = {k: str(e.get(k) or "")[:200].encode("utf-8", "replace").decode().replace("\0", "")
+            for k in ("tool", "tool_use", "agent", "agent_type", "source")}
+    cwd = e.get("cwd")
+    if not isinstance(cwd, str) or not cwd.startswith("/") or "\0" in cwd:
+        cwd = ""
+    cwd = cwd.encode("utf-8", "replace").decode()
     return {"session": session, "at": at, "event": event, "dur": dur, "interrupted": int(e.get("interrupted") is True),
-            "cwd": e.get("cwd"), **text}
+            "cwd": cwd, **text}
 
 
 async def repo_of(cwd: str) -> str | None:
@@ -119,6 +125,7 @@ class Ingest:
         self.db = usage_db.open_rw()
         self.repos: dict[str, str] = {}  # cwd → 元のリポジトリ
         self.projects: list[dict] = []
+        self.retries = 0
         self.span: int | None = None
 
     async def session_repo(self, session: str) -> str | None:
@@ -164,10 +171,20 @@ class Ingest:
         taken = spool.with_name("events.taken.jsonl")
         if taken.exists():
             found = [e for line in taken.read_text(errors="replace").split("\n") if line and (e := parse_event(line))]
-            places = {cwd: await self.place(cwd) or "" for cwd in {e["cwd"] for e in found if isinstance(e["cwd"], str)}}
-            rows = [tuple({**e, "repo": places.get(e["cwd"], "")}[c] for c in trace.COLUMNS) for e in found]
-            trace.add(self.db, rows, time.time())  # 消す前に落ちても、同じ行は 2 度入らない
+            places = {"": ""}
+            for cwd in {e["cwd"] for e in found} - {""}:
+                try:
+                    places[cwd] = await self.place(cwd)
+                except (OSError, ValueError):
+                    places[cwd] = ""
+            if None in places.values() and self.retries < 3:
+                self.retries += 1  # git の一時的な失敗。次の回でやり直す
+                return
+            self.retries = 0
+            rows = [tuple({**e, "repo": places[e["cwd"]] or ""}[c] for c in trace.COLUMNS) for e in found]
+            trace.add(self.db, rows)  # 消す前に落ちても、同じ行は 2 度入らない
             taken.unlink()
+        trace.expire(self.db, time.time())
         with contextlib.suppress(FileNotFoundError):
             spool.rename(taken)
 
