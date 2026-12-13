@@ -52,6 +52,14 @@ eq "値の無いイベントとサブエージェントでは変えない" "clau
 eq "hud の出力にも入る" "claude-opus-5-5" "$(sh_ "$HERE/bin/hud" json | jq -r '.[] | select(.session_id == "m1") | .model')"
 ev m1 Stop '{"model":"claude-haiku-5-5"}'
 eq "途中で変えたら追従する" "claude-haiku-5-5 " "$(st m1 model) $(st m1 effort)"
+ev m1 SessionStart '{"source":"compact"}'
+eq "compact では残す" "claude-haiku-5-5" "$(st m1 model)"
+jq -c '.mono += 1000' "$S/m1.json" >"$S/m1.tmp" && mv "$S/m1.tmp" "$S/m1.json"
+ev m1 Stop '{"model":"claude-opus-5-5"}'
+eq "記録より古いイベントでは変えない" "claude-haiku-5-5" "$(st m1 model)"
+jq -c '.mono -= 1000' "$S/m1.json" >"$S/m1.tmp" && mv "$S/m1.tmp" "$S/m1.json"
+ev m1 SessionStart '{"source":"resume"}'
+eq "再開したら、わかるまで書かない" null "$(st m1 model)"
 ev m1 SessionEnd
 
 # 状態の遷移

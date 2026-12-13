@@ -37,14 +37,14 @@ trace_event() { # trace_event <payload> <時刻> <dir>
 
 main() {
   local now=${EPOCHREALTIME/,/.}
-  local mono payload sid event cwd ntype agent tool model effort state dir file tmp project branch root pid start
+  local mono payload sid event cwd ntype agent tool model effort source state dir file tmp project branch root pid start
   # 最初に時刻を取る。async の hook は着く順が入れ替わるので、この時刻の順で並べる
   mono=$(cut -d' ' -f1 /proc/uptime)
   payload=$(cat)
   # 区切りは \x1f (タブは空白類なので、空の項目が詰まってずれる)
-  IFS=$'\x1f' read -r sid event cwd ntype agent tool model effort < <(
+  IFS=$'\x1f' read -r sid event cwd ntype agent tool model effort source < <(
     jq -r '[.session_id // "", .hook_event_name // "", .cwd // "", .notification_type // "", .agent_id // "", .tool_name // "",
-        (.model | if type == "string" then .[:80] else "" end), (.effort | if type == "object" then .level else . end | if type == "string" then .[:20] else "" end)]
+        (.model | if type == "string" then .[:80] else "" end), (.effort | if type == "object" then .level else . end | if type == "string" then .[:20] else "" end), .source // ""]
       | map(tostring | gsub("[\u001f\n]"; " ")) | join("\u001f")' <<<"$payload"
   ) || return 0
   [[ $sid =~ ^[A-Za-z0-9_-]+$ ]] || return 0
@@ -120,7 +120,7 @@ main() {
   jq -c \
     --arg sid "$sid" --arg event "$event" --arg state "$state" --arg cwd "$cwd" \
     --arg project "$project" --arg branch "$branch" --arg agent "$agent" --arg tool "$tool" \
-    --arg model "$model" --arg effort "$effort" \
+    --arg model "$model" --arg effort "$effort" --arg source "$source" \
     --argjson mono "$mono" --argjson at "$(date +%s)" \
     --argjson pid "${pid:-0}" --arg start "${start:-0}" \
     --arg pane "${TMUX_PANE:-}" --arg tmux "$tmux_sock" '
@@ -143,7 +143,10 @@ main() {
         . + {state: $state, event: $event, tool: (if $tool != "" then $tool else null end), mono: $mono, at: $at}
       else . end
     # SessionStart や UserPromptSubmit には入っていないので、前の値を残す。エフォートの無いモデルもある
-    | if $model != "" and $newer then . + {model: $model, effort: $effort} else . end
+    | if $model != "" and $newer then . + {model: $model, effort: $effort}
+      # kill された後の再開では、別のモデルかもしれない (compact は作業の途中でも来る)
+      elif $event == "SessionStart" and $source != "compact" and $newer then del(.model, .effort)
+      else . end
   ' <<<"$cur" >"$tmp" && mv -f "$tmp" "$file"
   rm -f "$tmp"
 }
