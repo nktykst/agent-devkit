@@ -240,7 +240,8 @@ v1 は**見るだけ**にする。画面から Claude に指示したり、許�
 
 **状態の置き場所:** `$XDG_RUNTIME_DIR/agent-devkit/` に置く。電源を切ると消えるので、夜の電源オフで状態が古いまま残らない。
 - **セッションごとの状態:** `hooks/hud-event` が `sessions/<session_id>.json` に書く。
-  - 中身は、状態、イベント、ツール名、プロジェクト、ブランチ、時刻（monotonic と epoch）、claude の PID と起動時刻、tmux の pane、サブエージェントの `agent_id`。
+  - 中身は、状態、イベント、ツール名、プロジェクト、ブランチ、時刻（monotonic と epoch）、claude の PID と起動時刻、tmux の pane、サブエージェントの `agent_id`、モデルとエフォート。
+  - モデルとエフォートは、ツールの前後と `Stop` の hook の入力にだけ入る。無いイベントでは前の値を残す。ただし `compact` 以外の `SessionStart` では、別のモデルで再開したかもしれないので消す。サブエージェントのイベントの値は使わない。
   - プロンプトの中身と、Notification の `message` は書かない。
   - 書き込みは `flock` で順にし、記録より古い時刻のイベントでは状態を変えない。
 - **プランの使用率:** statusline が `usage.json` に書く。

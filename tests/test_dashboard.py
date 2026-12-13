@@ -209,6 +209,11 @@ class Agents(Base):
                            self.session("3", "/r/p", "permission"))
         self.assertEqual([a["view"] for a in got], ["permission", "working", "idle"])
         self.assertEqual((got[2]["subagents"], got[2]["tool"]), (2, None))
+        self.assertEqual((got[2]["model"], got[2]["effort"]), (None, None))
+
+    def test_model(self):
+        got = self.collect(self.session("1", "/r/p", model="claude-opus-5-5", effort="high"), self.session("2", "/r/p", model="x", effort=""))
+        self.assertEqual({(a["model"], a["effort"]) for a in got}, {("claude-opus-5-5", "high"), ("x", None)})
 
     def test_failure_is_not_empty(self):
         self.command("agent-devkit-hud", "", 1)

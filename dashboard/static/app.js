@@ -86,11 +86,17 @@ function usage(u) {
   $("usage").replaceChildren(...rows);
 }
 
+// claude-opus-5-5 → Opus 5.5。形の違うものは、そのまま出す
+function modelName(id) {
+  const m = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?$/.exec(id);
+  return m ? `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] ? `.${m[3]}` : ""}${m[4] ? " (1M)" : ""}` : id;
+}
+
 function agents(d) {
   const none = { none: d.agents_error || "動いているエージェントはありません" };
   patch($("agents"), d.agents.length ? d.agents : [none], (a) => {
     if (a.none) return el("li", { className: "empty", textContent: a.none });
-    const meta = [a.branch, a.tool, a.subagents ? `サブエージェント ${a.subagents}` : ""].filter(Boolean).join(" · ");
+    const meta = [a.model ? [modelName(a.model), a.effort].filter(Boolean).join(" ") : "", a.branch, a.tool, a.subagents ? `サブエージェント ${a.subagents}` : ""].filter(Boolean).join(" · ");
     return el("li", {},
       el("span", { className: `state ${a.view}`, textContent: VIEW[a.view] || a.view }),
       el("span", { textContent: a.project }),
