@@ -76,7 +76,7 @@
               ];
             }
             ''
-              cp -r ${./hooks} hooks && cp -r ${./bin} bin && cp -r ${./tests} tests
+              cp -r ${./hooks} hooks && cp -r ${./bin} bin && cp -r ${./tests} tests && cp ${./install.sh} install.sh
               bash tests/hud.sh
               touch $out
             '';

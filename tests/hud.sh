@@ -209,6 +209,23 @@ mkdir -p "$HOME/.secrets"
 printf 'abc' >"$HOME/.secrets/dashboard-ingest"
 eq "otelHeadersHelper" '{"Authorization":"Bearer abc"}' "$(sh_ "$HERE/bin/otel-headers" | jq -c .)"
 
+# install.sh の、トークン量の設定を足す部分
+otel_install() { # otel_install <settings.json の中身> → 設定した後の中身
+  echo "$1" >"$W/settings.json"
+  { echo "backed_up=false bin=/B settings='$W/settings.json'"; sed -n '/^otel=/,/^fi$/p' "$HERE/install.sh"; } >"$W/otel.sh"
+  sh_ "$W/otel.sh" >"$W/otel.out"
+  jq -c . "$W/settings.json"
+}
+one=$(otel_install '{"env":{"FOO":"1"},"model":"m"}')
+eq "ほかの設定を残して足す" '["1","m","otlp","/B/agent-devkit-otel-headers"]' \
+  "$(jq -c '[.env.FOO, .model, .env.OTEL_METRICS_EXPORTER, .otelHeadersHelper]' <<<"$one")"
+eq "変える前の設定を退避する" 1 "$(find "$W" -name 'settings.json.bak-*' | wc -l)"
+eq "2 回目は変えない" "$one" "$(otel_install "$one")"
+eq "2 回目は設定済みと出す" 1 "$(grep -c '設定済み' "$W/otel.out")"
+for other in '{"env":{"OTEL_METRICS_EXPORTER":"console"}}' '{"otelHeadersHelper":"/x"}'; do
+  eq "別の OpenTelemetry の設定には触らない" "$other" "$(otel_install "$other")"
+done
+
 echo "---"
 echo "ok: $pass, NG: $fail"
 ((fail == 0))
