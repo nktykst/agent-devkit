@@ -81,6 +81,22 @@
               touch $out
             '';
 
+        dashboard =
+          pkgs.runCommand "dashboard-test"
+            {
+              nativeBuildInputs = [
+                (pkgs.python3.withPackages (ps: [ ps.fastapi ps.uvicorn ps.httpx ]))
+                pkgs.git
+                pkgs.nodejs
+              ];
+            }
+            ''
+              cp -r ${./dashboard} dashboard && cp -r ${./tests} tests
+              python -B -m unittest -v tests/test_dashboard.py
+              node --check dashboard/static/app.js
+              touch $out
+            '';
+
         chat =
           pkgs.runCommand "chat-test"
             {
