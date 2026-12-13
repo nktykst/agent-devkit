@@ -3,6 +3,7 @@
 #   scripts/check-public.sh            # 作業ツリーの追跡ファイルを検査
 #   scripts/check-public.sh --staged   # コミットしようとしている内容を検査 (pre-commit フック用)
 # パターン: 共通 (下記) + local/private-patterns.txt (個人の名前・ホスト名など。git 管理外)
+#   git worktree には local/ が無いので、リポジトリの本体のものも使う
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -17,12 +18,21 @@ patterns=(
   '^(export +)?[A-Z_]*(TOKEN|SECRET|PASSWORD)=[^$ ].+'                         # shell / .env
   '(^|[^a-z0-9])[a-z_]*(token|secret|password) *[:=] *"?[A-Za-z0-9_\-]{16,}'                    # YAML / TOML
 )
-if [[ -f local/private-patterns.txt ]]; then
-  while IFS= read -r line; do
+main=$(git rev-parse --path-format=absolute --git-common-dir)
+main=${main%/*}
+private=()
+common=${#patterns[@]}
+for f in "$PWD/local/private-patterns.txt" "$main/local/private-patterns.txt"; do
+  if [[ -f $f && $f != "${private[0]:-}" ]]; then private+=("$f"); fi
+done
+for f in "${private[@]}"; do
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
     [[ -z $line || $line == \#* ]] || patterns+=("$line")
-  done < local/private-patterns.txt
-else
-  echo "注意: local/private-patterns.txt が無いので共通パターンだけで検査します" >&2
+  done <"$f"
+done
+if ((${#patterns[@]} == common)); then
+  echo "注意: local/private-patterns.txt が無いか空なので共通パターンだけで検査します" >&2
 fi
 
 args=(-n -I -i -E)

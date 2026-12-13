@@ -59,6 +59,21 @@
               touch $out
             '';
 
+        check-public =
+          pkgs.runCommand "check-public-test"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.git
+                pkgs.coreutils
+              ];
+            }
+            ''
+              cp -r ${./scripts} scripts && cp -r ${./.githooks} .githooks && cp -r ${./tests} tests
+              bash tests/check-public.sh
+              touch $out
+            '';
+
         hud =
           pkgs.runCommand "hud-test"
             {
@@ -92,7 +107,7 @@
             }
             ''
               cp -r ${./dashboard} dashboard && cp -r ${./tests} tests
-              python -B -m unittest -v tests/test_dashboard.py tests/test_ingest.py
+              python -B -m unittest -v tests/test_dashboard.py tests/test_ingest.py tests/test_trace.py
               node --check dashboard/static/app.js
               touch $out
             '';
