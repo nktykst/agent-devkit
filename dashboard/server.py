@@ -121,7 +121,10 @@ class Hub:
 
     def shown(self) -> dict[str, str]:
         hidden = {p["path"] for p in self.listed or [] if p["hidden"]}
-        return {p["path"]: p["name"] for p in self.projects if p["path"] not in hidden}
+        projects = [p for p in self.projects if p["path"] not in hidden]
+        # bare リポジトリや、worktree だけを登録したときは、記録の場所が登録したパスと違う
+        trees = {w["path"]: p["name"] for p in projects for w in p["worktrees"] if w["path"] not in hidden}
+        return trees | {p["path"]: p["name"] for p in projects}
 
     async def refresh_sessions(self) -> None:
         try:
