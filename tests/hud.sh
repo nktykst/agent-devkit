@@ -113,6 +113,7 @@ eq "サブエージェントは数える" 1 "$(jq '.subagents | length' "$S/s3.j
 # SessionEnd
 ev s2 SessionEnd
 eq "SessionEnd で一覧から外す" "" "$(view s2)"
+eq "SessionEnd の後も cwd は残す (後から届くトークン量のため)" "$R" "$(st s2 cwd)"
 # 遅れて着いたイベントは、hook を始めた時刻が終わりの印より古い。印の時刻を先にずらしてまねる
 jq '.mono = 99999999' "$S/s2.json" >"$W/t" && mv "$W/t" "$S/s2.json"
 ev s2 Stop
@@ -202,6 +203,28 @@ eq "連鎖先が自分自身なら呼ばない" "[M] proj (feat) | ctx 12% | 5h 
 eq "rate_limits が無くても動く" "[M] proj (feat)" "$(jq 'del(.rate_limits, .context_window)' <<<"$input" | sh_ "$HERE/bin/statusline")"
 age_usage=$(jq -r '.five_hour.used_percentage' "$XDG_RUNTIME_DIR/agent-devkit/usage.json")
 eq "rate_limits が無い入力では記録を消さない" 42.7 "$age_usage"
+
+# 受け口のトークンを渡すヘッダー (ファイルの末尾に改行が無くても動く)
+mkdir -p "$HOME/.secrets"
+printf 'abc' >"$HOME/.secrets/dashboard-ingest"
+eq "otelHeadersHelper" '{"Authorization":"Bearer abc"}' "$(sh_ "$HERE/bin/otel-headers" | jq -c .)"
+
+# install.sh の、トークン量の設定を足す部分
+otel_install() { # otel_install <settings.json の中身> → 設定した後の中身
+  echo "$1" >"$W/settings.json"
+  { echo "backed_up=false bin=/B settings='$W/settings.json'"; sed -n '/^otel=/,/^fi$/p' "$HERE/install.sh"; } >"$W/otel.sh"
+  sh_ "$W/otel.sh" >"$W/otel.out"
+  jq -c . "$W/settings.json"
+}
+one=$(otel_install '{"env":{"FOO":"1"},"model":"m"}')
+eq "ほかの設定を残して足す" '["1","m","otlp","/B/agent-devkit-otel-headers"]' \
+  "$(jq -c '[.env.FOO, .model, .env.OTEL_METRICS_EXPORTER, .otelHeadersHelper]' <<<"$one")"
+eq "変える前の設定を退避する" 1 "$(find "$W" -name 'settings.json.bak-*' | wc -l)"
+eq "2 回目は変えない" "$one" "$(otel_install "$one")"
+eq "2 回目は設定済みと出す" 1 "$(grep -c '設定済み' "$W/otel.out")"
+for other in '{"env":{"OTEL_METRICS_EXPORTER":"console"}}' '{"otelHeadersHelper":"/x"}'; do
+  eq "別の OpenTelemetry の設定には触らない" "$other" "$(otel_install "$other")"
+done
 
 echo "---"
 echo "ok: $pass, NG: $fail"

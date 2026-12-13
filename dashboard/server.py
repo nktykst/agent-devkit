@@ -9,10 +9,12 @@ import contextlib
 import json
 import logging
 import os
+import sqlite3
 import time
 from pathlib import Path
 
 import collect
+import usage_db
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, StreamingResponse
@@ -22,6 +24,7 @@ STATIC = Path(__file__).parent / "static"
 AGENTS_EVERY = 3
 GIT_EVERY = 15
 GITHUB_EVERY = 300
+TOKENS_EVERY = 10
 HEARTBEAT = 15
 GIT_WAIT = 3  # 開いた直後に、プロジェクトの情報を待つ上限
 
@@ -46,6 +49,8 @@ class Hub:
         self.github_task: asyncio.Task | None = None
         self.next_git = 0.0
         self.next_github = 0.0
+        self.next_tokens = 0.0
+        self.tokens: dict | None = None
         self.opened = 0  # 見る人が 0 になるたびに進む
         self.fresh = False  # projects が、今回開いてから集めたものか
         self.git_failed = False
@@ -96,6 +101,16 @@ class Hub:
         await asyncio.gather(*(one(p) for p in projects))
         self.github = {p["path"]: self.github[p["path"]] for p in projects}
 
+    async def refresh_tokens(self, projects: list[dict]) -> None:
+        def name_of(repo: str) -> str:
+            return collect.locate(repo, projects) or collect.OTHER if repo else "不明"
+
+        try:
+            self.tokens = await asyncio.to_thread(usage_db.report, name_of)
+        except sqlite3.Error as e:
+            log.warning("トークン量を読めません: %s", e)
+            self.tokens = {"error": "トークン量の記録を読めません"}
+
     async def refresh(self) -> None:
         now = time.monotonic()
         if self.git_task is not None and self.git_task.done():
@@ -111,8 +126,12 @@ class Hub:
             self.github_task = asyncio.create_task(self.refresh_github())
             self.next_github = now + GITHUB_EVERY
         hidden = [p for p in self.listed or [] if p["hidden"]]
+        known = [*hidden, *self.projects]  # 同じパスなら hidden を優先
+        if self.fresh and now >= self.next_tokens:
+            await self.refresh_tokens(known)
+            self.next_tokens = now + TOKENS_EVERY
         try:
-            agents, agents_error = await collect.agents([*hidden, *self.projects]), None  # 同じパスなら hidden を優先
+            agents, agents_error = await collect.agents(known), None
         except collect.CollectError as e:
             log.warning("エージェントの状態を取れません: %s", e)
             agents, agents_error = [], "エージェントの状態を取れません"
@@ -123,6 +142,7 @@ class Hub:
                 "agents": agents,
                 "agents_error": agents_error,
                 "usage": collect.usage(),
+                "tokens": self.tokens if self.fresh else {"loading": True},
                 "projects": [
                     collect.public_project(p, self.github.get(p["path"], {"loading": True})) for p in self.projects
                 ] if self.fresh else [],
@@ -157,6 +177,7 @@ class Hub:
         self.data = None
         self.payload = {}
         self.next_git = 0.0
+        self.next_tokens = 0.0
         self.opened += 1
         self.fresh = False
 
