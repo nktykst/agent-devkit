@@ -122,9 +122,6 @@ eq "2 回目の sync では作らない" 3 "$(jq length "$HOME/remote.json")"
 jq '.[1].name = "renamed"' "$HOME/remote.json" >"$W/t" && mv "$W/t" "$HOME/remote.json"
 "$CHAT" sync >/dev/null
 eq "名前を変えたチャンネルも ID で追う" 3 "$(jq length "$HOME/remote.json")"
-A="$ST/projects/alpha/discord/access.json"
-eq "受けるのは、そのチャンネルの本人だけ" '{"101":{"requireMention":false,"allowFrom":["42"]}}' "$(jq -c .groups "$A")"
-eq "DM は受けない" 'allowlist 0' "$(jq -r '"\(.dmPolicy) \(.allowFrom | length)"' "$A")"
 eq "トークンを curl の引数に出さない" 0 "$(grep -c secret-token "$HOME/curl.args" || true)"
 
 # 起動
@@ -134,6 +131,9 @@ eq "全体の窓口と、プロジェクトごとのウィンドウを作る" al
 eq "どのセッションも Discord のチャンネルを受ける" 3 "$(calls 'map(select(.args[:2] == ["--channels", "plugin:discord@claude-plugins-official"])) | length')"
 eq "接続の時間をずらす" "0 14 7" "$(sort "$HOME/sleeps" | paste -sd' ')"
 eq "Discord への返事は許可なしでできる" 1 "$(calls 'map(select(.cwd | endswith("/alpha")))[0].args as $a | $a[($a | index("--allowedTools")) + 1]' | grep -c 'mcp__plugin_discord_discord__reply,')"
+A="$ST/projects/alpha/discord/access.json"
+eq "受けるのは、そのチャンネルの本人だけ" '{"101":{"requireMention":false,"allowFrom":["42"]}}' "$(jq -c .groups "$A")"
+eq "DM は受けない" 'allowlist 0' "$(jq -r '"\(.dmPolicy) \(.allowFrom | length)"' "$A")"
 eq "状態のディレクトリは 700" 700 "$(stat -c %a "$ST/projects/alpha/discord")"
 eq "全体の窓口は既定の状態を使う" "" "$(calls 'map(select(.cwd | endswith("/workspace")))[0].state')"
 eq "プロジェクトは分けた状態を使う" "$ST/projects/alpha/discord" "$(calls 'map(select(.cwd | endswith("/alpha")))[0].state')"
@@ -167,8 +167,18 @@ eq "false にしたものを add しても二重に書かない" 1 "$(grep -c '"
 echo '{"dmPolicy":"allowlist","allowFrom":[]}' >"$HUB/access.json"
 eq "本人の登録を外すと sync は失敗し" 1 "$(rc "$CHAT" sync)"
 eq "プロジェクトは止まる" hub "$(wins)"
+"$CHAT" stop
+start
+eq "起動し直しても、外した人を受け付けない" hub "$(wins)"
+: >"$HUB/access.json"
+eq "登録のファイルが空でも同じ" 1 "$(rc "$CHAT" sync)"
+echo '{"dmPolicy":"allowlist","allowFrom":["43"]}' >"$HUB/access.json"
+"$CHAT" stop
+start
+eq "人を替えると、起動し直したときに反映する" '["43"]' "$(jq -c '.groups[].allowFrom' "$A")"
 echo '{"dmPolicy":"allowlist","allowFrom":["42"]}' >"$HUB/access.json"
 "$CHAT" sync >/dev/null
+eq "動いている間でも sync で反映する" '["42"]' "$(jq -c '.groups[].allowFrom' "$A")"
 eq "登録し直せば戻る" alpha,gamma,hub "$(wins)"
 sed -i 's/discord = true/discord = false/' "$TOML"
 eq "最後の 1 つを外しても sync は成功し" 0 "$(rc "$CHAT" sync)"

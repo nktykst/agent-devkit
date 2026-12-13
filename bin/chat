@@ -112,6 +112,12 @@ EOF
   return "$rc"
 }
 
+# 話しかけてよい人 (DM でペアリングした人) の JSON の配列。居なければ失敗する。
+# 空のまま書くと、プラグインはチャンネルにいる全員を受け付けるので、呼ぶ側は失敗したら止める
+owners() {
+  jq -ce '.allowFrom // [] | select(length > 0)' "$TOKEN_DIR/access.json" 2>/dev/null
+}
+
 # プロジェクトのボットの状態を書く。受けるのは、そのチャンネルの、ペアリングした本人のメッセージだけ
 write_access() {
   local name=$1 channel=$2 owners=$3 dir=$STATE/projects/$1/discord tmp
@@ -126,14 +132,19 @@ write_access() {
 
 # 渡した一覧 (projects の出力) のウィンドウを作り、外れたものは閉じる (tmux のサーバーが動いているときに呼ぶ)
 ensure_windows() {
-  local list=$1 name path id want=" hub " n=0 self
+  local list=$1 name path id want=" hub " n=0 self who
   self=$(readlink -f "$0")
+  if [[ -n $list ]] && ! who=$(owners); then
+    log "話しかけてよい人が登録されていないので、プロジェクトの Claude を止めます"
+    list=""
+  fi
   while IFS=$'\t' read -r name path; do
     [[ -n $name ]] || continue
     valid_name "$name" || { log "プロジェクトの名前が使えません: $name"; continue; }
     [[ -n $(channel_of "$name") ]] || { log "$name: チャンネルがまだありません (agent-devkit-chat sync)"; continue; }
-    [[ -s $STATE/projects/$name/discord/access.json ]] || { log "$name: ボットの状態がありません (agent-devkit-chat sync)"; continue; }
     [[ -d $path ]] || { log "$name: ディレクトリがありません: $path"; continue; }
+    # 起動のたびに今の登録から書き直す (外した人を、前の写しのまま受け付けない)
+    write_access "$name" "$(channel_of "$name")" "$who"
     want+=" $name "
     if [[ -z $(window_of "$name") ]]; then
       # 同じボットで一度に接続すると Discord に断られるので、間を空ける
@@ -276,9 +287,7 @@ case "${1:-status}" in
       echo "対象のプロジェクトはありません (足すには agent-devkit-chat add <パス>)"
       exit 0
     fi
-    # 送信者が空だと、プラグインはチャンネルにいる全員を受け付ける。空のまま進めない
-    owners=$(jq -c '.allowFrom // []' "$TOKEN_DIR/access.json" 2>/dev/null) || owners='[]'
-    if [[ $(jq length <<<"$owners") == 0 ]]; then
+    if ! owners >/dev/null; then
       if running; then ensure_windows ""; fi # 登録を外された人を、受け付け続けない
       echo "話しかけてよい人が登録されていません。先に DM でペアリングしてください (README)" >&2
       exit 1
@@ -314,7 +323,6 @@ case "${1:-status}" in
       fi
       tmp=$(mktemp "$CHANNELS.XXXXXX")
       jq --arg n "$name" --arg i "$id" '.[$n] = $i' "$CHANNELS" >"$tmp" && mv -f "$tmp" "$CHANNELS"
-      write_access "$name" "$id" "$owners"
     done <<<"$list"
 
     register_plugin
