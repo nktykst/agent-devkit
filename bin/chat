@@ -120,8 +120,8 @@ git_dir_of() {
 # discord_auto のディレクトリの直下にある git リポジトリと、その worktree。一覧に書いたパスは、一覧の指定に従う
 # auto_projects <設定の JSON> <listed の出力>
 auto_projects() {
-  local conf=$1 roots root d real base flag name path line wt home main old
-  local -A listed_name=() listed_flag=() known=() taken=() found=()
+  local conf=$1 roots root d real base flag name path line wt home old n
+  local -A listed_name=() listed_flag=() known=() taken=() found=() owner=()
   local -a order=() fresh=()
   roots=$(jq -r --arg home "$HOME" '.discord_auto // [] | .[] | sub("^~(?=/|$)"; $home)' <<<"$conf") || return 1
   [[ -n $roots ]] || { rm -f "$AUTO"; return 0; }
@@ -140,8 +140,18 @@ auto_projects() {
       known[$path]=$name
       taken[$name]=1
       order+=("$path")
+      owner[$path]=$(git_dir_of "$path" || true)
     done < <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' "$AUTO")
   fi
+
+  # 前回見つけた worktree で、今もそのリポジトリを指しているものを残す。git の出力には頼らない
+  # (電源断で ref が壊れたときなど、git は成功を返しても、項目が欠けることがある)
+  keep_worktrees() {
+    local p
+    for p in "${order[@]}"; do
+      if [[ ${owner[$p]} == "$1" && -z ${listed_name[$p]:-} ]]; then note "$p" ""; fi
+    done
+  }
 
   # note <パス> <名前のもと>
   note() {
@@ -171,14 +181,13 @@ auto_projects() {
       [[ -d $d/.git && ! -L $d ]] || continue
       real=$(realpath "$d")
       [[ ${listed_flag[$real]:-true} == true && $real != *[[:cntrl:]]* ]] || continue
+      keep_worktrees "$(realpath "$real/.git")"
+      # 壊れているときに、上の階層のリポジトリを見に行かせない。
       # パスの中の改行を制御文字に替えて、行の区切りと混ざらないようにする
-      if ! wt=$(git -C "$real" worktree list --porcelain -z | tr '\n\0' '\1\n'); then
+      if ! wt=$(GIT_CEILING_DIRECTORIES=${real%/*} git -C "$real" worktree list --porcelain -z | tr '\n\0' '\1\n'); then
         # 動いているものを、git の失敗で止めない。ほかのリポジトリも巻き込まない
         echo "git が失敗しました。前回見つけたもののまま続けます: $real" >&2
-        for path in "${order[@]}"; do
-          [[ -z ${listed_name[$path]:-} ]] || continue
-          if [[ $path == "$real" || $(git_dir_of "$path") == "$(realpath "$real/.git")" ]]; then note "$path" ""; fi
-        done
+        if [[ -n ${known[$real]:-} && -z ${listed_name[$real]:-} ]]; then note "$real" ""; fi
         continue
       fi
       base=${listed_name[$real]:-}
@@ -188,13 +197,15 @@ auto_projects() {
         note "$real" "${real##*/}"
         base=${found[$real]}
       fi
-      path="" main=1
+      path="" n=0
       while IFS= read -r line; do
         case $line in
-          "worktree "*) path=${line#worktree } ;;
-          bare) main="" ;;
+          "worktree "*) # 最初の 1 つが、リポジトリの本体
+            path=${line#worktree }
+            n=$((n + 1))
+            ;;
           "branch "* | detached)
-            if [[ -n $main ]]; then main=""; continue; fi
+            ((n > 1)) || continue
             [[ -d $path && -z ${listed_name[$path]:-} && $path != *[[:cntrl:]]* ]] || continue
             # エージェントの作る一時的なもの (.claude/worktrees、/tmp など) は対象にしない。
             # 対象にすると、チャンネルの Claude が worktree を作るたびに、次の Claude が起動する
@@ -296,9 +307,12 @@ may_run() {
   if [[ $(cat "$STATE/projects/$1/allowed" 2>/dev/null) == "$(ident "$path")" ]]; then return 0; fi
   head=$(git -C "$path" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) || return 2
   main=$(git -C "$path" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p') || return 2
-  for ref in HEAD refs/remotes/origin/HEAD; do
-    if git -C "$main" merge-base --is-ancestor "$head" "$ref" 2>/dev/null; then return 0; fi
+  for ref in refs/remotes/origin/HEAD HEAD; do # origin は無いこともあるので、失敗かどうかは HEAD で決める
+    rc=0
+    git -C "$main" merge-base --is-ancestor "$head" "$ref" 2>/dev/null || rc=$?
+    ((rc != 0)) || return 0
   done
+  ((rc == 1)) || return 2
   return 1
 }
 
@@ -320,7 +334,7 @@ refresh_access() {
 
 # 渡した一覧 (projects の出力) のウィンドウを作り、外れたものは閉じる (tmux のサーバーが動いているときに呼ぶ)
 ensure_windows() {
-  local list=$1 name path id old want=" hub " n=0 self who
+  local list=$1 name path id old want=" hub " n=0 self who rc
   self=$(readlink -f "$0")
   if [[ -n $list ]] && ! who=$(owners); then
     log "話しかけてよい人が登録されていないので、プロジェクトの Claude を止めます"
@@ -331,7 +345,10 @@ ensure_windows() {
     valid_name "$name" || { log "プロジェクトの名前が使えません: $name"; continue; }
     [[ -n $(channel_of "$name") ]] || { log "$name: チャンネルがまだありません (agent-devkit-chat sync)"; continue; }
     [[ -d $path ]] || { log "$name: ディレクトリがありません: $path"; continue; }
-    may_run "$name" "$path" || continue # notify_waiting が知らせる
+    rc=0
+    may_run "$name" "$path" || rc=$?
+    if ((rc == 2)); then log "$name: コミットを確かめられないので動かしません (git の失敗か、まだコミットが無い): $path"; fi
+    ((rc == 0)) || continue # 1 のときは notify_waiting が知らせる
     # 起動のたびに今の登録から書き直す (外した人を、前の写しのまま受け付けない)
     write_access "$name" "$(channel_of "$name")" "$who" || { log "$name: ボットの状態を書けませんでした"; continue; }
     want+=" $name "
@@ -409,6 +426,7 @@ project_args() {
   # ウィンドウを作ってからここまでの間にも、ブランチは変わる。起動の直前にもう一度確かめ、動かすことを記録する
   if ! may_run "$NAME" "$DIR_PATH"; then
     log "$NAME: 起動の直前の確認を通らないので、起動しません (ブランチが変わったか、git の失敗)"
+    rm -f "$DISCORD_STATE_DIR/.env" # 動かさないものに、トークンの複製を残さない
     exit 1 # ウィンドウを閉じる。次の watch が、必要ならチャンネルに知らせる
   fi
   ident "$DIR_PATH" >"$STATE/projects/$NAME/allowed"
