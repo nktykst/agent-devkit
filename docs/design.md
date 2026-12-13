@@ -255,8 +255,10 @@ Phase 4 は 2 つに分けて作る。
 - **4a（画面が先）:** エージェント、使用率、プロジェクト、verify の結果と履歴。§6.6 のファイルと `agent-devkit-hud json` を読むだけなので、受け口、トークン、SQLite は要らない。状態の決め方（6.3）は `agent-devkit-hud` だけが持つ。
   - 画面を開いている間だけ集める（エージェントは 3 秒、git は 15 秒、GitHub は 5 分おき）。
   - `Host` が `localhost`、`127.0.0.1`、`*.ts.net` 以外の要求は断る（DNS rebinding で、よそのページから読まれないように）。
-  - 出したくないプロジェクトは、`projects.toml` に `dashboard = false` と書く。
+  - 出したくないプロジェクトは、`projects.toml` に `dashboard = false` と書く。その中のセッションは「その他」になる。
 - **4b（トークン量）:** OpenTelemetry の受け口と、SQLite での集計。
+
+§5 の Phase 4 の完了条件のうち、トークン量の一致と、受け口のポートの条件は 4b で、残りは 4a で確かめる。
 
 ## 7. 未決事項
 - [ ] 仕事の案件で Claude Code を使ってよいか（案件ごと）。守秘の条件があれば、別の Unix ユーザーに分ける
