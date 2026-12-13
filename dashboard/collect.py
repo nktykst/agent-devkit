@@ -150,7 +150,7 @@ def read_verify(root: str) -> list[dict] | None:
 
 async def worktree_info(wt: dict) -> dict:
     try:
-        dirty = (await git(wt["path"], "status", "--porcelain", "-z")).count("\0")
+        dirty = (await git(wt["path"], "status", "--porcelain")).count("\n")
     except CollectError:
         dirty = None  # 1 つの失敗で、ほかの worktree まで消さない
     return {**wt, "dirty": dirty, "verify": read_verify(wt["path"])}
@@ -206,6 +206,8 @@ def check_state(rollup: list[dict] | None) -> str | None:
 
 def branch_ci(runs: list[dict], branch: str) -> dict | None:
     """最新の commit の run を、workflow ごとに最新の 1 つにして、1 つにまとめる。"""
+    # --branch は head の名前で絞るので、fork の同じ名前のブランチからの PR も混ざる
+    runs = [r for r in runs if r["event"] not in ("pull_request", "pull_request_target")]
     latest: dict[str, dict] = {}
     for r in runs:  # 新しい順
         if r["headSha"] == runs[0]["headSha"]:
@@ -249,7 +251,7 @@ async def github_info(root: str) -> dict | None:
         gh("pr", "list", "--limit", str(GITHUB_LIMIT + 1), "--json",
            "number,title,url,isDraft,headRefName,statusCheckRollup"),
         gh("run", "list", "--branch", branch, "--limit", "20", "--json",
-           "status,conclusion,url,workflowName,headSha"),
+           "status,conclusion,url,workflowName,headSha,event"),
     )
     return {
         # 上限より 1 件多く頼み、超えたかどうかを画面で「50+」と示す

@@ -170,6 +170,7 @@ function project(p) {
 function projects(d) {
   const items = [...d.projects];
   if (d.projects_error) items.unshift({ className: "error", note: d.projects_error });
+  else if (d.projects_loading) items.push({ className: "empty", note: "取得中" });
   else if (!items.length) items.push({ className: "empty", note: "~/.config/agent-devkit/projects.toml にプロジェクトがありません" });
   patch($("projects"), items, project);
 }
