@@ -80,6 +80,27 @@
               bash tests/hud.sh
               touch $out
             '';
+
+        chat =
+          pkgs.runCommand "chat-test"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.jq
+                pkgs.yq-go
+                pkgs.coreutils
+                pkgs.gnugrep
+                pkgs.gnused
+                pkgs.gawk
+                pkgs.util-linux
+                pkgs.tmux
+              ];
+            }
+            ''
+              cp -r ${./bin} bin && cp -r ${./tests} tests
+              bash tests/chat.sh
+              touch $out
+            '';
       };
     };
 }
