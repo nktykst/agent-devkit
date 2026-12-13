@@ -210,7 +210,7 @@ in
     Install.WantedBy = [ "default.target" ];
   };
 
-  # worktree が消えたプレビューを片付ける
+  # worktree が消えたプレビューを片付け、止まったものの公開をやめる
   systemd.user.services.agent-devkit-preview-gc = {
     Unit.Description = "Clean up previews of removed worktrees (agent-devkit)";
     Service = {
@@ -220,10 +220,10 @@ in
     };
   };
   systemd.user.timers.agent-devkit-preview-gc = {
-    Unit.Description = "Clean up previews every 10 minutes (agent-devkit)";
+    Unit.Description = "Clean up previews every 2 minutes (agent-devkit)";
     Timer = {
-      OnStartupSec = "2min";
-      OnUnitActiveSec = "10min";
+      OnStartupSec = "1min";
+      OnUnitActiveSec = "2min";
     };
     Install.WantedBy = [ "timers.target" ];
   };

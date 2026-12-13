@@ -10,6 +10,6 @@ worktree の中で `agent-devkit-preview` を使う。
 - `agent-devkit-preview list` / `down` — 一覧 / 止める。`down --volumes` はプレビューのデータも消すので、頼まれたときだけ使う
 
 守ること:
-- 初めて起動するプロジェクトでは、先に `compose.yaml` と設定を読み、本番や共有の環境 (データベース、API、メール送信) につながらないことを確かめる。つながるなら、起動の前に相手に確認する
+- 初めて起動するプロジェクトでは、先に `compose.yaml` と設定を読み、本番や共有の環境 (データベース、API、メール送信) につながらないことと、外に公開するサービス (cloudflared、ngrok など) が無いことを確かめる。つながるなら、起動の前に相手に確認する
 - 「見せるポートを決められません」と出たら、画面のサービスを選んで `--service サービス:ポート` を付ける。毎回要るなら `~/.config/agent-devkit/projects.toml` の `preview_service` に書くことを提案する
 - URL は tailnet の中でだけ開ける。`tailscale funnel` は使わない

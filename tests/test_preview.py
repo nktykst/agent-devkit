@@ -3,6 +3,7 @@
 import http.server
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -52,9 +53,32 @@ class Compose(unittest.TestCase):
                          ("p1", "p1_link", "p1_data", "p1_none"))
         self.assertIn("ports", MODEL["services"]["db"])  # 元は変えない
 
+    def test_images(self):
+        web = {"build": {"context": "/r", "tags": ["app:dev"]}, "image": "app"}
+        got = preview.transform({"services": {"web": web, "worker": {"image": "app"}, "db": {"image": "mysql"}}}, "p", "web", 1, 2)["services"]
+        self.assertEqual(got["web"]["build"], {"context": "/r"})
+        self.assertNotIn("image", got["web"])
+        self.assertEqual((got["worker"]["image"], got["worker"]["pull_policy"]), ("p-web", "never"))  # web が作るもの
+        self.assertEqual(got["db"], {"image": "mysql"})
+
+    def test_restart_profiles_and_replicas(self):
+        got = preview.transform({"services": {"web": {"profiles": ["x"], "scale": 2, "deploy": {"replicas": 2, "restart_policy": {"condition": "any"}}}}}, "p", "web", 1, 2)
+        self.assertEqual({k: v for k, v in got["services"]["web"].items() if k != "ports"}, {"deploy": {}})
+
+    def test_database_files_are_separate(self):
+        def bind(target, **kw):
+            return {"type": "bind", "source": "/r/x", "target": target, **kw}
+        s = {"web": {}, "db": {"volumes": [bind("/var/lib/mysql/"), bind("/src"), bind("/data/db", read_only=True)]}}
+        with mock.patch("builtins.print"):
+            got = preview.transform({"services": s}, "p", "web", 1, 2)
+        self.assertEqual([v["type"] for v in got["services"]["db"]["volumes"]], ["volume", "bind", "bind"])
+        self.assertEqual(got["volumes"], {got["services"]["db"]["volumes"][0]["source"]: {"name": "p_preview-data-db-0"}})
+
     def test_refuses(self):
         for change in ({"volumes": {"d": {"external": True, "name": "shared"}}}, {"networks": {"n": {"external": True}}},
-                       {"services": {"web": {"network_mode": "host"}}}):
+                       {"services": {"web": {"network_mode": "host"}}}, {"services": {"web": {"network_mode": "container:x"}}},
+                       {"services": {"web": {"volumes_from": ["container:x"]}}}, {"services": {"web": {"external_links": ["x"]}}},
+                       {"volumes": {"d": {"driver_opts": {"type": "none", "device": "/data"}}}}, {"networks": {"n": {"driver": "macvlan"}}}):
             with self.assertRaises(preview.PreviewError):
                 preview.transform({**MODEL, **change}, "p", "web", 1, 2)
 
@@ -94,7 +118,9 @@ class Proxy(unittest.TestCase):
         threading.Thread(target=app.serve_forever, daemon=True).start()
         self.addCleanup(app.server_close)
         self.addCleanup(app.shutdown)
-        port, host = preview.free_port(), "dev.example.ts.net"
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port, host = s.getsockname()[1], "dev.example.ts.net"
         with tempfile.TemporaryDirectory() as d:
             conf = Path(d) / "c"
             conf.write_text(preview.caddyfile(host, port, app.server_port))
@@ -146,6 +172,9 @@ class Flow(unittest.TestCase):
         self.real_run("git", "commit", "-q", "--allow-empty", "-m", "x")
         (self.repo / "compose.yaml").touch()
         self.calls, self.units, self.bound, self.healthy, self.up_code = [], set(), set(), True, 0
+        self.app, self.tailscale = True, True
+        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
         self.serve = {"9100": "http://127.0.0.1:1234"}  # ほかの用途
 
     def real_run(self, *cmd):
@@ -153,14 +182,18 @@ class Flow(unittest.TestCase):
 
     def fake_show(self, *cmd, cwd=None):
         self.calls.append(cmd)
+        if callable(self.up_code):
+            return self.up_code()
         return self.up_code
 
-    def fake_run(self, *cmd, cwd=None, check=True, stdin=None):
+    def fake_run(self, *cmd, cwd=None, check=True, timeout=0):
         self.calls.append(cmd)
         if cmd[0] == "git":
             return self.real_run(*cmd)
         if cmd[:2] == ("tailscale", "status"):
             return json.dumps({"Self": {"DNSName": "dev.example.ts.net."}})
+        if cmd[0] == "tailscale" and not self.tailscale:
+            raise preview.PreviewError("tailscaled")
         if cmd[:3] == ("tailscale", "serve", "status"):
             return json.dumps({"TCP": {p: {"HTTPS": True} for p in self.serve},
                                "Web": {f"dev.example.ts.net:{p}": {"Handlers": {"/": {"Proxy": t}}} for p, t in self.serve.items()}})
@@ -173,7 +206,7 @@ class Flow(unittest.TestCase):
         if "config" in cmd:
             return json.dumps(MODEL)
         if "ps" in cmd:
-            return "id\n"
+            return "id\n" if self.app else ""
         if cmd[0] == "systemd-run":
             name = next(c for c in cmd if c.startswith("--unit=")).removeprefix("--unit=")
             self.units.add(name)
@@ -192,7 +225,7 @@ class Flow(unittest.TestCase):
         return code, "\n".join(str(c.args[0]) for c in out.call_args_list)
 
     def files(self):
-        return sorted(p.name for p in (self.w / "state/agent-devkit/preview").iterdir() if p.name != "lock")
+        return sorted(p.name for p in (self.w / "state/agent-devkit/preview").iterdir() if p.suffix != ".lock")
 
     def test_up_and_down(self):
         self.assertEqual(self.cli("up"), (0, "https://dev.example.ts.net:9101/"))  # ほかが使う 9100 は避ける
@@ -221,25 +254,81 @@ class Flow(unittest.TestCase):
         (self.w / "config/agent-devkit").mkdir(parents=True)
         (self.w / "config/agent-devkit/projects.toml").write_text(f'[[project]]\npath="{self.repo}"\npreview_command="npx vite --port $PORT"\n')
         self.assertEqual(self.cli("up")[0], 0)
-        unit = next(c for c in self.calls if c[0] == "systemd-run" and c[-1] == "npx vite --port $PORT")
+        unit = next(c for c in self.calls if c[0] == "systemd-run" and c[-1] == "npx vite --port $$PORT")
         self.assertIn(f"--setenv=PORT={preview.load_all()[0]['app_port']}", unit)
         self.assertFalse(any(c[0] == "docker" for c in self.calls))
 
-    def test_gc(self):
+    def downs(self, volumes):
+        return [c for c in self.calls if "down" in c and ("--volumes" in c) == volumes]
+
+    def test_gc_closes_dead_apps(self):
         self.cli("up")
         self.cli("gc")
         self.assertIn("9101", self.serve)
-        self.units.clear()  # 再起動した
+        self.app = False
+        self.calls.clear()
         self.cli("gc")
-        self.assertIn("9101", self.serve)  # up の途中かもしれない
+        self.assertEqual((list(self.serve), self.units, len(preview.load_all())), (["9100"], set(), 1))
+        self.assertFalse(self.downs(False) + self.downs(True))  # ログを見られるよう、コンテナは残す
+
+    def test_gc_after_killed_up(self):
+        self.cli("up")
+        preview.save({**preview.load_all()[0], "state": "starting"})
+        self.cli("gc")
+        self.assertEqual((list(self.serve), preview.load_all()[0]["state"]), (["9100"], "stopped"))
+
+    def test_gc_keeps_data_until_really_removed(self):
+        wt = self.w / "wt"
+        self.real_run("git", "worktree", "add", "-q", "-b", "x", str(wt))
+        (wt / "compose.yaml").touch()
+        with mock.patch("builtins.print"):
+            preview.main(["up", str(wt)])
+        wt.rename(self.w / "moved")  # 見えないだけ
+        self.cli("gc")
+        self.cli("gc")
+        self.assertEqual((list(self.serve), len(self.downs(True)), len(preview.load_all())), (["9100"], 0, 1))
+        (self.w / "moved").rename(wt)
+        self.cli("gc")
+        self.assertNotIn("missing", preview.load_all()[0])
+        self.real_run("git", "worktree", "remove", "--force", str(wt))
+        self.cli("gc")
+        self.assertEqual((len(self.downs(True)), self.files()), (1, []))
+
+    def test_gc_gives_up_after_days(self):
+        self.cli("up")
         p = preview.load_all()[0]
-        preview.save({**p, "at": 0})
+        preview.save({**p, "root": str(self.w / "gone"), "main": str(self.w / "gone")})  # リポジトリごと見えない
         self.cli("gc")
-        self.assertEqual((list(self.serve), len(preview.load_all())), (["9100"], 1))
-        preview.save({**p, "root": str(self.w / "gone")})
+        self.assertEqual(len(preview.load_all()), 1)
+        preview.save({**preview.load_all()[0], "missing": 1})
         self.cli("gc")
         self.assertEqual(self.files(), [])
-        self.assertTrue(any("--volumes" in c for c in self.calls))
+
+    def test_keeps_record_when_still_open(self):
+        self.cli("up")
+        self.tailscale = False
+        self.assertEqual(self.cli("down", "--volumes")[0], 1)
+        self.assertEqual(len(preview.load_all()), 1)
+        self.tailscale = True
+        self.assertEqual(self.cli("down", "--volumes")[0], 0)
+        self.assertEqual((list(self.serve), self.files()), (["9100"], []))
+
+    def test_one_operation_at_a_time(self):
+        codes = []
+
+        def meanwhile():
+            codes.extend([self.cli("down", "--volumes")[0], self.cli("up")[0], self.cli("gc")[0]])
+            return 0
+
+        self.up_code = meanwhile
+        self.assertEqual(self.cli("up")[0], 0)
+        self.assertEqual((codes, self.downs(True), self.downs(False)), ([1, 1, 0], [], []))
+
+    def test_terminated_up_is_cleaned(self):
+        self.up_code = lambda: os.kill(os.getpid(), signal.SIGTERM) or time.sleep(1)
+        with self.assertRaises(SystemExit):
+            self.cli("up")
+        self.assertEqual((list(self.serve), preview.load_all()[0]["state"], len(self.downs(False))), (["9100"], "stopped", 1))
 
     def test_does_not_close_others(self):
         self.cli("up")

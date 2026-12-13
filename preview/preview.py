@@ -10,10 +10,12 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -24,8 +26,14 @@ import urllib.request
 from pathlib import Path
 
 PORTS = range(9100, 9200)  # 外に見せるポート。tailscale serve と Caddy が同じ番号を使う
+# アプリのポートは、これを足したもの。OS が一時的に配る範囲だと、アプリが止まった後に別のものが使い、公開されうる
+APP_OFFSET = 10000
+MISSING_DAYS = 14  # worktree が見えないだけのとき、データを消すまでの日数
 # 画面ではないことが明らかなポート (データベースなど)
 NOT_WEB = {1433, 1521, 3306, 5432, 5672, 6379, 9042, 9200, 9300, 11211, 27017}
+# データベースのファイルの場所。ホストの場所をそのまま使うと、普段の起動と同じファイルを開いて壊れる
+DATA_DIRS = {"/var/lib/mysql", "/var/lib/mariadb", "/var/lib/postgresql", "/var/lib/postgresql/data", "/data/db", "/data",
+             "/bitnami/mysql", "/bitnami/mariadb", "/bitnami/postgresql", "/usr/share/elasticsearch/data"}
 COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 
 
@@ -67,19 +75,42 @@ def save(p: dict) -> None:
 
 @contextlib.contextmanager
 def lock():
-    with (state_dir() / "lock").open("w") as f:
+    """ポートを選ぶ間のロック。"""
+    with (state_dir() / "all.lock").open("w") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         yield
+
+
+class Busy(PreviewError):
+    pass
+
+
+@contextlib.contextmanager
+def own(ident: str):
+    """1 つの worktree への操作が重ならないようにする。"""
+    with (state_dir() / f"{ident}.lock").open("w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as e:
+            raise Busy("このプレビューは、別の操作 (起動など) の途中です。終わるのを待ってください") from e
+        yield
+
+
+def ident_of(root: str) -> str:
+    return hashlib.sha256(root.encode()).hexdigest()[:12]
 
 
 # ---- 外のコマンド ----
 
 
-def run(*cmd: str, cwd: str | Path | None = None, check: bool = True, stdin: str | None = None) -> str:
+def run(*cmd: str, cwd: str | Path | None = None, check: bool = True, timeout: int = 180) -> str:
     try:
-        r = subprocess.run(cmd, cwd=cwd, input=stdin, capture_output=True, text=True)
+        r = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError as e:
         raise PreviewError(f"{cmd[0]} がありません") from e
+    except subprocess.TimeoutExpired as e:
+        said = b"".join(x if isinstance(x, bytes) else x.encode() for x in (e.stdout, e.stderr) if x).decode(errors="replace")
+        raise PreviewError(f"{' '.join(cmd[:4])} が {timeout} 秒で終わりません:\n{said.strip()[-2000:]}") from e
     if check and r.returncode != 0:
         raise PreviewError(f"{' '.join(cmd[:4])} が失敗しました:\n{(r.stderr or r.stdout).strip()[-2000:]}")
     return r.stdout
@@ -87,7 +118,18 @@ def run(*cmd: str, cwd: str | Path | None = None, check: bool = True, stdin: str
 
 def show(*cmd: str, cwd: str | Path | None = None) -> int:
     """出力をそのまま見せる。"""
-    return subprocess.run(cmd, cwd=cwd, stdout=sys.stderr).returncode
+    p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=sys.stderr)
+    try:
+        return p.wait()
+    except BaseException:
+        # すぐに kill すると、頼み終えたコンテナの作成が、片付けの後に終わることがある
+        p.terminate()
+        try:
+            p.wait(20)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        raise
 
 
 def git_root(path: str) -> str:
@@ -130,7 +172,7 @@ def start_unit(p: dict, part: str, cwd: str, env: dict[str, str], *cmd: str) -> 
     run("systemctl", "--user", "stop", unit(p, part), check=False)
     run("systemctl", "--user", "reset-failed", unit(p, part), check=False)
     run("systemd-run", "--user", "--collect", f"--unit={unit(p, part)}", f"--working-directory={cwd}",
-        *(f"--setenv={k}={v}" for k, v in env.items()), "--", *cmd)
+        *(f"--setenv={k}={v}" for k, v in env.items()), "--", *(c.replace("$", "$$") for c in cmd))  # systemd に展開させない
 
 
 def active(p: dict, part: str) -> bool:
@@ -153,15 +195,9 @@ def can_bind(port: int) -> bool:
 def pick_port(previous: int | None, others: set[int]) -> int:
     """前に使ったポートが空いていれば同じにする (URL が変わらないように)。"""
     for port in [*([previous] if previous in PORTS else []), *PORTS]:
-        if port not in others and can_bind(port):
+        if port not in others and can_bind(port) and can_bind(port + APP_OFFSET):
             return port
     raise PreviewError("空いているポートがありません。agent-devkit-preview list で、使っていないものを止めてください")
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def open_to_others(port: int, tables=("/proc/net/tcp", "/proc/net/tcp6")) -> bool:
@@ -218,16 +254,45 @@ def transform(model: dict, project: str, service: str, target: int, app_port: in
     """docker compose config の結果を、ほかの worktree や普段の起動とぶつからない形にする。"""
     model = json.loads(json.dumps(model))
     model["name"] = project
-    for name, s in (model.get("services") or {}).items():
+    services = model.get("services") or {}
+    volumes = model["volumes"] = model.get("volumes") or {}
+    built: dict[str, str] = {}  # 元のイメージ名 → 作るサービス
+    for name, s in services.items():
+        if "build" in s and s.get("image"):
+            built.setdefault(s["image"], name)
+    for name, s in services.items():
         if s.get("network_mode") == "host":
             raise PreviewError(f"{name} は network_mode: host なので、ポートを閉じられません")
-        s.pop("container_name", None)
-        s.pop("ports", None)  # 見せるもの以外は、ホストに出さない
+        outside = [str(s.get(k) or "") for k in ("network_mode", "ipc", "pid")] + [str(v) for v in s.get("volumes_from") or []]
+        if any(v.startswith("container:") for v in outside) or s.get("external_links"):
+            raise PreviewError(f"{name} は、この Compose の外のコンテナを使うので、起動しません。ほかの環境のデータに触るおそれがあります")
+        for key in ("container_name", "ports", "profiles"):  # 見せるもの以外は、ホストに出さない
+            s.pop(key, None)
         s.pop("restart", None)  # 再起動の後に、勝手に動き出さない
+        (s.get("deploy") or {}).pop("restart_policy", None)
         if "build" in s:
-            s.pop("image", None)  # 別の worktree のイメージを上書きしない
-    model["services"][service]["ports"] = [
+            # 別の worktree や普段のイメージを上書きしない。名前は Compose が「プロジェクト-サービス」にする
+            s.pop("image", None)
+            s["build"].pop("tags", None)
+        elif s.get("image") in built:
+            s.update(image=f"{project}-{built[s['image']]}", pull_policy="never")
+        for n, v in enumerate(s.get("volumes") or []):
+            if v.get("type") == "bind" and not v.get("read_only") and v["target"].rstrip("/") in DATA_DIRS:
+                s["volumes"][n] = {"type": "volume", "source": f"preview-data-{name}-{n}", "target": v["target"]}
+                volumes[f"preview-data-{name}-{n}"] = {}
+                print(f"{name} の {v['target']} は、ホストの {v.get('source')} の代わりに、プレビュー専用の空のデータを使います", file=sys.stderr)
+    web = services[service]
+    web.pop("scale", None)  # ポートは 1 つなので、1 つだけ動かす
+    (web.get("deploy") or {}).pop("replicas", None)
+    web["ports"] = [
         {"mode": "ingress", "host_ip": "127.0.0.1", "target": target, "published": str(app_port), "protocol": "tcp"}]
+    for name, v in volumes.items():
+        opts = (v or {}).get("driver_opts") or {}
+        if opts.get("device") and opts.get("type") != "tmpfs":
+            raise PreviewError(f"ボリューム {name} は、決まった場所 ({opts['device']}) を使うので、起動しません。ほかの環境のデータに触るおそれがあります")
+    for name, v in (model.get("networks") or {}).items():
+        if v and v.get("driver") in ("macvlan", "ipvlan", "host"):
+            raise PreviewError(f"ネットワーク {name} は {v['driver']} で、外から直接つながるので、起動しません")
     for key, kind in (("networks", "ネットワーク"), ("volumes", "ボリューム")):
         for name, v in (model.get(key) or {}).items():
             if v and v.get("external"):
@@ -264,14 +329,27 @@ def compose(p: dict) -> list[str]:
     return ["docker", "compose", "-p", p["project"], "-f", str(state_dir() / f"{p['id']}.compose")]
 
 
+def close(p: dict) -> None:
+    """公開をやめる。できなければ失敗にする (記録を残し、後でやり直せるように)。"""
+    run("systemctl", "--user", "stop", unit(p, "proxy"), check=False)
+    serve_off(p["port"])
+
+
 def stop(p: dict, volumes: bool) -> None:
-    """動いているものを止める。記録は残す。"""
-    with contextlib.suppress(PreviewError):
-        serve_off(p["port"])
-    for part in ("proxy", "app"):
-        run("systemctl", "--user", "stop", unit(p, part), check=False)
+    """公開をやめ、動いているものを止める。記録は残す。"""
+    failed = None
+    try:
+        close(p)
+    except PreviewError as e:
+        failed = e  # コンテナは止めておく
+    run("systemctl", "--user", "stop", unit(p, "app"), check=False)
     if p["kind"] == "compose" and (state_dir() / f"{p['id']}.compose").exists():
+        run(*compose(p), "rm", "-sfv", cwd=state_dir(), check=False)  # 名前の無いボリュームは、down では残る
         run(*compose(p), "down", "--remove-orphans", *(["--volumes", "--rmi", "local"] if volumes else []), cwd=state_dir())
+    if failed:
+        raise PreviewError(f"公開をやめられませんでした。もう一度 down してください: {failed}")
+    p["state"] = "stopped"
+    save(p)
 
 
 def forget(p: dict) -> None:
@@ -291,7 +369,7 @@ def answers(port: int) -> bool:
         urllib.request.build_opener(urllib.request.ProxyHandler({}), Stay).open(req, timeout=5).close()
     except urllib.error.HTTPError:
         return True
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, http.client.HTTPException):
         return False
     return True
 
@@ -309,22 +387,26 @@ def logs(p: dict, lines: int = 60) -> str:
 
 
 def up(root: str, service: str | None, timeout: int) -> dict:
+    with own(ident_of(root)):
+        return start(root, service, timeout)
+
+
+def start(root: str, service: str | None, timeout: int) -> dict:
     main = main_root(root)
     conf = settings(root, main)
-    ident = hashlib.sha256(root.encode()).hexdigest()[:12]
+    ident = ident_of(root)
     old = next((p for p in load_all() if p["id"] == ident), None)
     name = re.sub(r"[^a-z0-9]+", "-", os.path.basename(main).lower()).strip("-") or "app"
-    p = {"id": ident, "root": root, "branch": run("git", "-C", root, "branch", "--show-current").strip(),
-         "project": f"preview-{name}-{ident}", "app_port": free_port(), "at": int(time.time())}
+    p = {"id": ident, "root": root, "main": main, "state": "starting", "branch": run("git", "-C", root, "branch", "--show-current").strip(),
+         "project": f"preview-{name}-{ident}"}
     command = conf.get("preview_command")
-    model = None
     if command and not service:
         p |= {"kind": "command", "service": None}
     elif any((Path(root) / f).exists() for f in COMPOSE_FILES):
         raw = json.loads(run("docker", "compose", "-p", p["project"], "config", "--format", "json", cwd=root))
         svc, target = choose_service(raw, service or conf.get("preview_service"))
         p |= {"kind": "compose", "service": svc}
-        model = transform(raw, p["project"], svc, target, p["app_port"])
+        transform(raw, p["project"], svc, target, 0)  # 起動できないものなら、前のを止める前にわかるように
     else:
         raise PreviewError("起動のしかたがわかりません。compose.yaml を置くか、~/.config/agent-devkit/projects.toml に "
                            'preview_command = "npx vite --host 127.0.0.1 --port $PORT --strictPort" のように書いてください')
@@ -334,13 +416,16 @@ def up(root: str, service: str | None, timeout: int) -> dict:
     with lock():
         others = {q["port"] for q in load_all() if q["id"] != ident} | set(serve_ports())
         p["port"] = pick_port(old and old["port"], others)
+        p["app_port"] = p["port"] + APP_OFFSET
         p["url"] = f"https://{host}:{p['port']}/"
         save(p)
     try:
-        if model:
+        if p["kind"] == "compose":
+            model = transform(raw, p["project"], svc, target, p["app_port"])
             # 環境変数の値が入るので、本人だけが読めるようにする
             write_private(state_dir() / f"{ident}.compose", json.dumps(model))
-            if show(*compose(p), "up", "-d", "--build", "--remove-orphans", cwd=state_dir()) != 0:
+            env_file = ["--env-file", f"{root}/.env"] if (Path(root) / ".env").is_file() else []  # secrets の environment が使う
+            if show(*compose(p), *env_file, "up", "-d", "--build", "--remove-orphans", cwd=state_dir()) != 0:
                 raise PreviewError("コンテナを起動できませんでした")
         else:
             env = {"PORT": str(p["app_port"]), "PATH": os.environ["PATH"]}
@@ -366,9 +451,14 @@ def up(root: str, service: str | None, timeout: int) -> dict:
             time.sleep(0.1)
         else:
             raise PreviewError("中継 (Caddy) を起動できませんでした")
-        run("tailscale", "serve", "--bg", f"--https={p['port']}", f"http://127.0.0.1:{p['port']}")
+        # tailnet で HTTPS が有効でないと、有効にする URL を出して待ち続ける
+        run("tailscale", "serve", "--bg", f"--https={p['port']}", f"http://127.0.0.1:{p['port']}", timeout=30)
+        p["state"] = "up"
+        save(p)
     except BaseException:
         # 途中で止めたときも、動きかけのものを残さない。データは、直してやり直せるよう残す
+        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(s, signal.SIG_IGN)
         with contextlib.suppress(PreviewError):
             stop(p, volumes=False)
         raise
@@ -379,27 +469,62 @@ def running(p: dict) -> bool:
     return active(p, "proxy") and not dead(p)
 
 
+def removed(p: dict) -> bool:
+    """worktree が本当に消されたか。移動の途中や、ディスクが見えないだけのときは False。"""
+    main = p.get("main")
+    if not main or main == p["root"] or not os.path.isdir(main):
+        return False
+    try:
+        listed = run("git", "-C", main, "worktree", "list", "--porcelain", "-z")
+    except PreviewError:
+        return False
+    return f"worktree {p['root']}" not in listed.split("\0")
+
+
+def tidy(p: dict) -> None:
+    if not os.path.isdir(p["root"]):
+        since = p.setdefault("missing", int(time.time()))
+        if removed(p) or time.time() - since > MISSING_DAYS * 86400:
+            stop(p, volumes=True)
+            forget(p)
+        elif p["state"] != "stopped":
+            stop(p, volumes=False)
+        else:
+            save(p)
+        return
+    if p.pop("missing", None):
+        save(p)
+    if p["state"] == "starting":  # 起動の途中で kill された (動いている最中なら、ロックで飛ばしている)
+        stop(p, volumes=False)
+    elif p["state"] == "up" and dead(p):
+        close(p)  # 空いたポートを別のものが使うと、それが公開される。ログを見られるよう、コンテナは残す
+    elif p["state"] == "up" and not active(p, "proxy"):
+        stop(p, volumes=False)
+
+
 def gc() -> None:
-    """worktree が消えたものを片付け、再起動などで止まったものの公開をやめる。"""
-    for p in load_all():
+    """worktree が消えたものを片付け、止まったものの公開をやめる。"""
+    for found in load_all():
         try:
-            if not os.path.isdir(p["root"]):
-                stop(p, volumes=True)
-                forget(p)
-            elif not active(p, "proxy"):
-                # up の途中 (まだ中継が無い) のものには触らない
-                if time.time() - p["at"] > 3600:
-                    serve_off(p["port"])
+            with own(found["id"]):
+                for p in load_all():  # 待つ間に変わったかもしれない
+                    if p["id"] == found["id"]:
+                        tidy(p)
+        except Busy:
+            pass
         except PreviewError as e:
-            print(f"{p['root']}: {e}", file=sys.stderr)
+            print(f"{found['root']}: {e}", file=sys.stderr)
 
 
 def find(root: str) -> dict:
-    ident = hashlib.sha256(root.encode()).hexdigest()[:12]
     for p in load_all():
-        if p["id"] == ident:
+        if p["id"] == ident_of(root):
             return p
     raise PreviewError("ここのプレビューはありません")
+
+
+def interrupted(number: int, _frame) -> None:
+    raise SystemExit(128 + number)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -419,12 +544,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.action == "up":
+            for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                signal.signal(number, interrupted)
             print(up(git_root(args.path), args.service, args.timeout)["url"])
         elif args.action == "down":
-            p = find(git_root(args.path))
-            stop(p, args.volumes)
-            if args.volumes or p["kind"] == "command":
-                forget(p)
+            root = git_root(args.path)
+            with own(ident_of(root)):
+                p = find(root)
+                stop(p, args.volumes)
+                if args.volumes or p["kind"] == "command":
+                    forget(p)
             print("止めました")
         elif args.action == "list":
             for p in load_all():
