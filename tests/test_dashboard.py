@@ -22,6 +22,9 @@ import server  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 
+server.GIT_WAIT = 15  # 遅い CI でも、git の収集を待つ
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
