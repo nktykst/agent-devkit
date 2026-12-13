@@ -51,6 +51,14 @@ let
     runtimeInputs = [ pkgs.jq pkgs.coreutils pkgs.gawk pkgs.gnused pkgs.git pkgs.fzf pkgs.fd pkgs.tmux ];
     text = builtins.readFile ../bin/hud;
   };
+  # 管制ダッシュボード (設計書 §6): hud と git と gh から集めて、読み取り専用の画面を出す
+  agent-devkit-dashboard = pkgs.writeShellApplication {
+    name = "agent-devkit-dashboard";
+    runtimeInputs = [ agent-devkit-hud pkgs.git pkgs.gh ];
+    text = ''
+      exec ${pkgs.python3.withPackages (ps: [ ps.fastapi ps.uvicorn ])}/bin/python -B ${../dashboard}/server.py
+    '';
+  };
   # Discord から話しかける Claude Code (Channels)。resurrect / continuum を読まない専用の tmux 設定で動かす
   agent-devkit-chat-tmux-conf = pkgs.writeText "agent-devkit-chat.tmux.conf" ''
     set -g mouse on
@@ -81,6 +89,7 @@ in
     agent-devkit-hud
     agent-devkit-hud-event
     agent-devkit-statusline
+    agent-devkit-dashboard
     bun
     fzf
     neovim
@@ -154,6 +163,17 @@ in
       # 中のループが Ctrl-b x などで終わっても戻す
       Restart = "always";
       RestartSec = 30;
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
+
+  # 127.0.0.1 だけで待ち受ける。tailnet へは tailscale serve で出す (README)
+  systemd.user.services.agent-devkit-dashboard = {
+    Unit.Description = "Read-only dashboard for agents and projects (agent-devkit)";
+    Service = {
+      ExecStart = "${agent-devkit-dashboard}/bin/agent-devkit-dashboard";
+      Restart = "on-failure";
+      RestartSec = 10;
     };
     Install.WantedBy = [ "default.target" ];
   };
