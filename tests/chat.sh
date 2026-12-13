@@ -7,6 +7,8 @@ W=$(mktemp -d)
 export HOME="$W/home" XDG_RUNTIME_DIR="$W/run" TMUX_TMPDIR="$W/run"
 unset TMUX XDG_STATE_HOME XDG_CONFIG_HOME DISCORD_STATE_DIR
 BIN="$HOME/.local/bin"
+REAL_SLEEP=$(type -P sleep)
+export REAL_SLEEP
 mkdir -p "$BIN" "$XDG_RUNTIME_DIR" "$HOME/src/alpha" "$HOME/src/beta" "$HOME/.claude/channels/discord" "$HOME/.claude/plugins" "$HOME/.claude/projects/x"
 export AGENT_DEVKIT_CHAT_TMUX_CONF="$W/tmux.conf"
 : >"$W/tmux.conf"
@@ -67,6 +69,9 @@ case "$method $url" in
   "GET "*/guilds/900/channels) cat "$HOME/remote.json"; printf '\n200' ;;
   "POST "*/guilds/900/channels)
     if [[ -e $HOME/deny ]]; then printf '{"message":"Missing Permissions"}\n403'; exit 0; fi
+    "$REAL_SLEEP" 0.3 # ロックが無ければ、同時の sync がここで重なる
+    exec 8>"$HOME/api.lock" # 偽の API の書き込みは 1 つずつ
+    flock 8
     id=$((100 + $(jq length "$HOME/remote.json")))
     jq -c --argjson b "$body" --arg i "$id" '. + [$b + {id: $i}]' "$HOME/remote.json" >"$HOME/r.tmp"
     mv "$HOME/r.tmp" "$HOME/remote.json"
@@ -256,20 +261,114 @@ repo "$HOME/src/aaa"
 eq "上限を超えた分は動かさず、前からのものを残す" hub,my-app,my-app-feat-login "$(wins)"
 eq "status に出す" 1 "$("$CHAT" status | grep -c '上限.*aaa')"
 
+# 閉じたウィンドウ
+tmux -L agent-devkit-chat kill-window -t chat:my-app
+"$CHAT" watch >/dev/null
+eq "閉じたウィンドウは開き直す" hub,my-app,my-app-feat-login "$(wins)"
+
+# git が一時的に失敗したとき
+g -C "$HOME/src/login2" switch -q -c renamed
+cp "$M/.git/config" "$W/config"
+echo '[broken' >"$M/.git/config"
+eq "git の失敗で止めない" "1 hub,my-app,my-app-feat-login" "$(rc "$CHAT" watch) $(wins)"
+cp "$W/config" "$M/.git/config"
+"$CHAT" watch >/dev/null
+eq "直れば、前の名前のまま続く" hub,my-app,my-app-feat-login "$(wins)"
+
+# 一覧が空に見えるとき
+cp "$TOML" "$W/toml"
+: >"$TOML"
+eq "一覧が空になっても、watch は止めない" "1 hub,my-app,my-app-feat-login" "$(rc "$CHAT" watch) $(wins)"
+cp "$W/toml" "$TOML"
+
 # 場所ごと見えないとき
 mv "$HOME/src" "$HOME/src.gone"
 eq "ディレクトリごと見えなければ失敗し" 1 "$(rc "$CHAT" watch)"
 eq "何も止めない" hub,my-app,my-app-feat-login "$(wins)"
+mkdir "$HOME/src"
+eq "空のマウントポイントでも止めない" "1 hub,my-app,my-app-feat-login" "$(rc "$CHAT" watch) $(wins)"
+rmdir "$HOME/src"
 mv "$HOME/src.gone" "$HOME/src"
 
-# 信頼の確認で止まっているとき
+# 名前に仕込まれたコマンド
+repo "$HOME/src/z#(touch \$HOME-PWN)" # 実行されると $W/home-PWN ができる
 sed -i 's/^discord_max = 2/discord_max = 9/' "$TOML"
+"$CHAT" watch >/dev/null
+command sleep 1
+eq "ディレクトリ名のコマンドを実行しない" 0 "$(find "$W" -maxdepth 1 -name '*PWN*' | wc -l)"
+eq "(準備) そのリポジトリも動いている" 1 "$(wins | grep -c 'z-touch')"
+rm -rf "$HOME/src/z#"*
+"$CHAT" watch >/dev/null
+
+# 本体に無いコミットを含む worktree
+g -C "$M" worktree add -q -b pr-1 "$HOME/src/pr-1"
+g -C "$HOME/src/pr-1" commit -q --allow-empty -m theirs
+"$CHAT" watch >/dev/null
+"$CHAT" watch >/dev/null
+eq "本体に無いコミットがあれば、動かさない" 0 "$(wins | grep -c pr-1)"
+eq "そのことを、チャンネルに 1 回だけ知らせる" 1 "$(grep -c 'allow my-app-pr-1' "$HOME/messages")"
+"$CHAT" allow my-app-pr-1 >/dev/null
+"$CHAT" watch >/dev/null
+eq "allow すると動く" 1 "$(wins | grep -c my-app-pr-1)"
+g -C "$HOME/src/login2" commit -q --allow-empty -m mine
+"$CHAT" watch >/dev/null
+eq "動き始めた後のコミットでは止めない" 1 "$(wins | grep -c my-app-feat-login)"
+g -C "$M" worktree remove --force "$HOME/src/pr-1"
+g -C "$M" worktree add -q "$HOME/src/pr-1" pr-1
+"$CHAT" watch >/dev/null
+tmux -L agent-devkit-chat kill-window -t chat:my-app-pr-1 2>/dev/null || true
+"$CHAT" watch >/dev/null
+eq "作り直した worktree は、もう一度確かめる" 0 "$(wins | grep -c pr-1)"
+g -C "$M" worktree remove --force "$HOME/src/pr-1"
+"$CHAT" watch >/dev/null
+: >"$HOME/messages"
+
+# bare の .git
+repo "$W/seed"
+mkdir "$HOME/src/bb" && g clone -q --bare "$W/seed" "$HOME/src/bb/.git"
+g -C "$HOME/src/bb" worktree add -q "$HOME/src/bb/main" main
+"$CHAT" watch >/dev/null
+eq "bare なら worktree だけを対象にする" bb-main "$(wins | tr , '\n' | grep '^bb')"
+rm -rf "$HOME/src/bb"
+"$CHAT" watch >/dev/null
+
+# ほかのプロジェクトのチャンネルを、名前で取らない
+jq 'map(if .name == "my-app" then .name = "zed" else . end)' "$HOME/remote.json" >"$W/t" && mv "$W/t" "$HOME/remote.json"
+repo "$HOME/src/zed"
+for _ in 1 2 3; do ("$CHAT" sync >/dev/null 2>&1 && echo ok >>"$W/synced") & done
+wait
+eq "同時に sync しても、どれも失敗しない" 3 "$(wc -l <"$W/synced")"
+eq "同じチャンネルを 2 つのプロジェクトで使わない" 0 "$(jq '[.[]] | length - (unique | length)' "$ST/channels.json")"
+eq "同時に sync しても、チャンネルを二重に作らない" 2 "$(jq 'map(select(.name == "zed")) | length' "$HOME/remote.json")"
+eq "ウィンドウも二重に作らない" 1 "$(wins | tr , '\n' | grep -c '^zed$')"
+
+# Discord の API が失敗しているとき
+touch "$HOME/deny"
+repo "$HOME/src/new"
+rm -rf "$HOME/src/zed"
+echo '{"dmPolicy":"allowlist","allowFrom":["99"]}' >"$HUB/access.json"
+eq "API の失敗は知らせる" 43 "$(rc "$CHAT" watch)"
+eq "話しかけてよい人の変更は反映する" '["99"]' "$(jq -c '.groups[].allowFrom' "$ST/projects/my-app/discord/access.json")"
+eq "消えたものは止める" 0 "$(wins | tr , '\n' | grep -c '^zed$')"
+n=$(wc -l <"$HOME/curl.args")
+"$CHAT" watch >/dev/null
+eq "同じ失敗を毎分は繰り返さない" "$n" "$(wc -l <"$HOME/curl.args")"
+rm "$HOME/deny"
+"$CHAT" sync >/dev/null
+eq "直ったら sync で反映する" 1 "$(wins | tr , '\n' | grep -c '^new$')"
+echo '{"dmPolicy":"allowlist","allowFrom":["42"]}' >"$HUB/access.json"
+
+# 信頼の確認で止まっているとき
+printf '\n[[project]]\nname = "back"\npath = "~/src/b\\\\s"\ndiscord = false\n' >>"$TOML"
+repo "$HOME/src/b\\s"
 echo "$HOME/src/aaa" >"$HOME/untrusted"
+tmux -L agent-devkit-chat kill-window -t chat:aaa # 開き直して、確認の画面を出す
 "$CHAT" watch >/dev/null
 for _ in $(seq 50); do tmux -L agent-devkit-chat capture-pane -p -t chat:aaa | grep -q 'trust this' && break; command sleep 0.1; done
 "$CHAT" watch >/dev/null
 "$CHAT" watch >/dev/null
 eq "承認を待っていることを、そのチャンネルに 1 回だけ知らせる" 1 "$(grep -c 'attach aaa' "$HOME/messages")"
+eq "\\ を含むパスでも false が効く" 0 "$(wins | grep -c 'b-s')"
 eq "ほかのチャンネルには出さない" 1 "$(grep -c "/messages" "$HOME/messages")"
 
 # 話しかけてよい人の変更は、watch が反映する
@@ -277,7 +376,7 @@ echo '{"dmPolicy":"allowlist","allowFrom":["44"]}' >"$HUB/access.json"
 "$CHAT" watch >/dev/null
 eq "登録の変更も watch が反映する" '["44"]' "$(jq -c '.groups[].allowFrom' "$ST/projects/my-app/discord/access.json")"
 echo '{"allowFrom":{"a":1}}' >"$HUB/access.json"
-eq "登録の形が壊れていれば止める" "1 hub" "$(rc "$CHAT" watch) $(wins)"
+eq "登録の形が壊れていれば止める" "0 hub" "$(rc "$CHAT" watch) $(wins)"
 echo '{"dmPolicy":"allowlist","allowFrom":["42"]}' >"$HUB/access.json"
 sed -i '/^discord_auto/d; /^discord_max/d; /"secret"/,$d' "$TOML"
 sed -i '$d' "$TOML" # 最後に残る [[project]]
