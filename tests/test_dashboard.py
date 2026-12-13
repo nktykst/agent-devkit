@@ -111,6 +111,15 @@ class Projects(Base):
         info = asyncio.run(collect.project_info({"name": "x", "path": str(r)}))
         self.assertEqual((info["error"], [w["dirty"] for w in info["worktrees"]]), (None, [0, None]))
 
+    def test_rename_is_one_change(self):
+        r = self.repo()
+        (r / "a").write_text("x\n")
+        self.git(r, "add", "a")
+        self.git(r, "commit", "-q", "-m", "a")
+        self.git(r, "mv", "a", "b")
+        info = asyncio.run(collect.project_info({"name": "x", "path": str(r)}))
+        self.assertEqual(info["worktrees"][0]["dirty"], 1)
+
     def test_timeout_kills_children(self):
         pid = self.w / "pid"
         with self.assertRaises(collect.CollectError):
@@ -202,12 +211,14 @@ class GitHub(Base):
         self.assertEqual(collect.check_state([{"state": "SUCCESS"}]), "ok")
 
     def test_branch_ci(self):
-        def r(sha, name, conclusion):
-            return {"headSha": sha, "workflowName": name, "status": "completed", "conclusion": conclusion, "url": f"{sha}/{name}"}
+        def r(sha, name, conclusion, event="push"):
+            return {"event": event, "headSha": sha, "workflowName": name, "status": "completed", "conclusion": conclusion, "url": f"{sha}/{name}"}
         self.assertIsNone(collect.branch_ci([], "main"))
         runs = [r("b", "docs", "success"), r("b", "ci", "failure"), r("b", "docs", "failure"), r("a", "old", "failure")]
         self.assertEqual(collect.branch_ci(runs, "main"), {"state": "failed", "url": "b/ci", "branch": "main"})
         self.assertEqual(collect.branch_ci([runs[0], *runs[2:]], "main")["state"], "ok")
+        fork = r("f", "ci", "failure", "pull_request")
+        self.assertEqual(collect.branch_ci([fork, runs[0]], "main")["state"], "ok")
 
     def test_success(self):
         r = self.repo()
@@ -289,7 +300,10 @@ class Server(Base):
             self.assertEqual(hub.version, version)
             # 状態が変わったら送る
             self.command("agent-devkit-hud", "[]")
-            second = await asyncio.wait_for(anext(stream), 15)
+            async with asyncio.timeout(15):
+                async for second in stream:  # 途中の値 (GitHub の取得の終わりなど) が先に来ることがある
+                    if not json.loads(second.removeprefix("data: "))["agents"]:
+                        break
             await stream.aclose()
             self.assertFalse(hub.wake.is_set())  # 見ている人がいなければ集めない
             self.assertIsNone(hub.data)  # 次に開いた人に、古い値を出さない
@@ -300,6 +314,27 @@ class Server(Base):
         self.assertEqual((first["agents"][0]["project"], first["agents"][0]["view"]), ("proj", "permission"))
         self.assertEqual(first["projects"][0]["worktrees"][0]["branch"], "main")
         self.assertEqual((second["agents"], second["agents_error"]), ([], None))
+
+    def test_reopen_and_git_failure(self):
+        self.projects(f'[[project]]\nname="proj"\npath="{self.repo()}"\n')
+        self.command("agent-devkit-hud", "[]")
+
+        async def go():
+            hub = server.Hub()
+            await hub.refresh()
+            self.assertEqual(len(hub.payload["projects"]), 1)
+            hub.forget()
+            with mock.patch.object(collect, "load_projects", side_effect=ValueError), self.assertLogs("uvicorn.error"):
+                await hub.refresh()
+                await hub.refresh()  # 次に git を集めるまでの間も、失敗の印を残す
+            self.assertTrue(hub.payload["failed"])
+            # 前に開いたときの古い値は出さない
+            self.assertEqual((hub.payload["projects"], hub.payload["projects_loading"]), ([], True))
+            hub.next_git = 0
+            await hub.refresh()
+            self.assertEqual((hub.payload["failed"], len(hub.payload["projects"])), (False, 1))
+
+        asyncio.run(go())
 
     def test_failures_are_shown(self):
         self.projects(f'[[project]]\nname="proj"\npath="{self.repo()}"\n')

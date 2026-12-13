@@ -23,6 +23,7 @@ AGENTS_EVERY = 3
 GIT_EVERY = 15
 GITHUB_EVERY = 300
 HEARTBEAT = 15
+GIT_WAIT = 3  # 開いた直後に、プロジェクトの情報を待つ上限
 
 log = logging.getLogger("uvicorn.error")
 
@@ -45,6 +46,19 @@ class Hub:
         self.github_task: asyncio.Task | None = None
         self.next_git = 0.0
         self.next_github = 0.0
+        self.opened = 0  # 見る人が 0 になるたびに進む
+        self.fresh = False  # projects が、今回開いてから集めたものか
+        self.git_failed = False
+
+    async def collect_git(self) -> None:
+        opened = self.opened
+        try:
+            await self.refresh_projects()
+            self.git_failed = False
+            self.fresh = opened == self.opened
+        except Exception:
+            log.exception("git の情報を集められません")
+            self.git_failed = True  # 次に成功するまで、画面に出し続ける
 
     async def refresh_projects(self) -> None:
         try:
@@ -85,13 +99,13 @@ class Hub:
     async def refresh(self) -> None:
         now = time.monotonic()
         if self.git_task is not None and self.git_task.done():
-            task, self.git_task = self.git_task, None
-            task.result()
+            self.git_task = None
         if self.git_task is None and now >= self.next_git:
             self.next_git = now + GIT_EVERY
-            self.git_task = asyncio.create_task(self.refresh_projects())
-            if self.listed is None:
-                await self.git_task  # 最初だけ待つ。あとは、遅い repo でエージェントの表示を遅らせない
+            self.git_task = asyncio.create_task(self.collect_git())
+        if not self.fresh and self.git_task is not None:
+            # 開いた直後だけ待つ。遅い repo があっても、エージェントの表示は遅らせない
+            await asyncio.wait({self.git_task}, timeout=GIT_WAIT)
         new = any(p["path"] not in self.github for p in self.projects)
         if (new or now >= self.next_github) and (self.github_task is None or self.github_task.done()):
             self.github_task = asyncio.create_task(self.refresh_github())
@@ -104,13 +118,14 @@ class Hub:
             agents, agents_error = [], "エージェントの状態を取れません"
         await self.publish(
             {
-                "failed": False,
+                "failed": self.git_failed,
+                "projects_loading": not self.fresh,
                 "agents": agents,
                 "agents_error": agents_error,
                 "usage": collect.usage(),
                 "projects": [
                     collect.public_project(p, self.github.get(p["path"], {"loading": True})) for p in self.projects
-                ],
+                ] if self.fresh else [],
                 "projects_error": self.projects_error,
             }
         )
@@ -142,6 +157,8 @@ class Hub:
         self.data = None
         self.payload = {}
         self.next_git = 0.0
+        self.opened += 1
+        self.fresh = False
 
     async def stream(self):
         self.viewers += 1
