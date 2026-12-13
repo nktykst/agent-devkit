@@ -99,7 +99,10 @@ def own(ident: str, wait: float = 0):
                 if time.monotonic() >= deadline:
                     raise Busy("このプレビューは、別の操作 (起動など) の途中です。終わるのを待ってください") from e
                 time.sleep(0.2)
-        yield f.fileno()
+        try:
+            yield f.fileno()
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)  # 渡した先に常駐するものがいても、ここで外す
 
 
 def ident_of(root: str) -> str:
@@ -280,6 +283,7 @@ def transform(model: dict, project: str, service: str, target: int, app_port: in
             s.pop(key, None)
         s.pop("restart", None)  # 再起動の後に、勝手に動き出さない
         (s.get("deploy") or {}).pop("restart_policy", None)
+        ours = "build" in s or full_name(s.get("image") or "") in built  # 自分で作るアプリのイメージを使う
         if "build" in s:
             # 別の worktree や普段のイメージを上書きしない。名前は Compose が「プロジェクト-サービス」にする
             s.pop("image", None)
@@ -287,7 +291,7 @@ def transform(model: dict, project: str, service: str, target: int, app_port: in
         elif full_name(s.get("image") or "") in built:
             s.update(image=f"{project}-{built[full_name(s['image'])]}", pull_policy="never")
         # /data は、自分で作るアプリでは素材などの置き場所にも使う
-        separate = DATA_DIRS - {"/data"} if "build" in s else DATA_DIRS
+        separate = DATA_DIRS - {"/data"} if ours else DATA_DIRS
         for n, v in enumerate(s.get("volumes") or []):
             if v.get("type") == "bind" and not v.get("read_only") and v["target"].rstrip("/") in separate:
                 s["volumes"][n] = {"type": "volume", "source": f"preview-data-{name}-{n}", "target": v["target"]}
@@ -475,8 +479,6 @@ def start(root: str, service: str | None, timeout: int, held: int) -> dict:
         run("tailscale", "serve", "--bg", f"--https={p['port']}", f"http://127.0.0.1:{p['port']}", timeout=30)
         p["state"] = "up"
         save(p)
-        for note in notes:
-            print(note, file=sys.stderr)
     except BaseException:
         # 途中で止めたときも、動きかけのものを残さない。データは、直してやり直せるよう残す
         for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -484,6 +486,8 @@ def start(root: str, service: str | None, timeout: int, held: int) -> dict:
         with contextlib.suppress(PreviewError):
             stop(p, volumes=False)
         raise
+    for note in notes:
+        print(note, file=sys.stderr)
     return p
 
 
@@ -502,7 +506,7 @@ def removed(p: dict) -> bool:
     except PreviewError:
         return False
     trees = [x.removeprefix("worktree ") for x in listed.split("\0") if x.startswith("worktree ")]
-    return p["root"] not in {os.path.realpath(t) for t in trees}
+    return os.path.realpath(p["root"]) not in {os.path.realpath(t) for t in trees}
 
 
 def tidy(p: dict) -> None:

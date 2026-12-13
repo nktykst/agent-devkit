@@ -73,12 +73,13 @@ class Compose(unittest.TestCase):
     def test_database_files_are_separate(self):
         def bind(target, **kw):
             return {"type": "bind", "source": "/r/x", "target": target, **kw}
-        s = {"web": {"build": {}, "volumes": [bind("/data")]},
+        s = {"web": {"build": {}, "image": "app", "volumes": [bind("/data")]}, "worker": {"image": "app", "volumes": [bind("/data")]},
              "db": {"volumes": [bind("/var/lib/mysql/"), bind("/src"), bind("/data/db", read_only=True), bind("/data")]}}
         notes = []
         got = preview.transform({"services": s}, "p", "web", 1, 2, notes)
         self.assertEqual([v["type"] for v in got["services"]["db"]["volumes"]], ["volume", "bind", "bind", "volume"])
-        self.assertEqual(got["services"]["web"]["volumes"][0]["type"], "bind")  # アプリの素材かもしれない
+        for name in ("web", "worker"):
+            self.assertEqual(got["services"][name]["volumes"][0]["type"], "bind")  # アプリの素材かもしれない
         self.assertEqual((got["volumes"][got["services"]["db"]["volumes"][0]["source"]], len(notes)), ({"name": "p_preview-data-db-0"}, 2))
 
     def test_refuses(self):
@@ -300,6 +301,14 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.cli("gc")[0], 0)
         self.assertNotIn("9101", self.serve)
 
+    def test_lock_is_released_even_if_a_child_keeps_it(self):
+        with preview.own("x") as held:
+            child = subprocess.Popen(["sleep", "30"], pass_fds=(held,))
+            self.addCleanup(child.wait)
+            self.addCleanup(child.kill)
+        with preview.own("x"):
+            pass
+
     def test_removed(self):
         sub = self.repo / "real"
         sub.mkdir()
@@ -309,6 +318,7 @@ class Flow(unittest.TestCase):
         p = {"root": str(sub / "wt"), "main": str(self.repo)}
         self.assertFalse(preview.removed(p))  # 一覧のパスにシンボリックリンクが入っている
         self.assertFalse(preview.removed({**p, "main": str(sub)}))  # 元の場所がマウントされていない
+        self.assertFalse(preview.removed({**p, "root": str(link / "wt")}))  # 記録の側に入っている
         self.real_run("git", "worktree", "remove", "--force", str(link / "wt"))
         self.assertTrue(preview.removed(p))
 
