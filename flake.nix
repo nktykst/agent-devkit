@@ -59,6 +59,21 @@
               touch $out
             '';
 
+        check-public =
+          pkgs.runCommand "check-public-test"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.git
+                pkgs.coreutils
+              ];
+            }
+            ''
+              cp -r ${./scripts} scripts && cp -r ${./.githooks} .githooks && cp -r ${./tests} tests
+              bash tests/check-public.sh
+              touch $out
+            '';
+
         hud =
           pkgs.runCommand "hud-test"
             {
