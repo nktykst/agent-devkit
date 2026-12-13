@@ -110,6 +110,8 @@
                 pkgs.gawk
                 pkgs.util-linux
                 pkgs.tmux
+                pkgs.git
+                pkgs.findutils
               ];
             }
             ''
