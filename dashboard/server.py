@@ -14,10 +14,11 @@ import time
 from pathlib import Path
 
 import collect
+import trace
 import usage_db
 import uvicorn
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 STATIC = Path(__file__).parent / "static"
@@ -51,6 +52,8 @@ class Hub:
         self.next_github = 0.0
         self.next_tokens = 0.0
         self.tokens: dict | None = None
+        self.sessions: list[dict] = []
+        self.sessions_error: str | None = None
         self.opened = 0  # 見る人が 0 になるたびに進む
         self.fresh = False  # projects が、今回開いてから集めたものか
         self.git_failed = False
@@ -111,6 +114,36 @@ class Hub:
             log.warning("トークン量を読めません: %s", e)
             self.tokens = {"error": "トークン量の記録を読めません"}
 
+    def known(self) -> list[dict]:
+        # 同じパスなら hidden を優先
+        return [*(p for p in self.listed or [] if p["hidden"]), *self.projects]
+
+    def alive(self) -> set[str]:
+        return {a["id"] for a in self.payload.get("agents", [])}
+
+    async def refresh_sessions(self) -> None:
+        known = self.known()
+        try:
+            self.sessions = await asyncio.to_thread(trace.recent, lambda repo: collect.locate(repo, known) if repo else None, self.alive())
+            self.sessions_error = None
+        except sqlite3.Error as e:
+            log.warning("セッションの記録を読めません: %s", e)
+            self.sessions, self.sessions_error = [], "セッションの記録を読めません"
+
+    async def trace(self, wanted: str) -> dict | None:
+        known = self.known()
+
+        def read() -> dict | None:
+            events = trace.load(wanted)
+            if not events:
+                return None
+            # 途中で別の場所へ移ったセッションは、一度でも見せない場所にいたら名前を出さない
+            places = {collect.locate(repo, known) if repo else None for repo in {e["repo"] for e in events}}
+            project = collect.locate(events[-1]["repo"], known) if None not in places else None
+            return trace.public(events, project, wanted in self.alive())
+
+        return await asyncio.to_thread(read)
+
     async def refresh(self) -> None:
         now = time.monotonic()
         if self.git_task is not None and self.git_task.done():
@@ -125,10 +158,10 @@ class Hub:
         if (new or now >= self.next_github) and (self.github_task is None or self.github_task.done()):
             self.github_task = asyncio.create_task(self.refresh_github())
             self.next_github = now + GITHUB_EVERY
-        hidden = [p for p in self.listed or [] if p["hidden"]]
-        known = [*hidden, *self.projects]  # 同じパスなら hidden を優先
+        known = self.known()
         if self.fresh and now >= self.next_tokens:
             await self.refresh_tokens(known)
+            await self.refresh_sessions()
             self.next_tokens = now + TOKENS_EVERY
         try:
             agents, agents_error = await collect.agents(known), None
@@ -142,6 +175,8 @@ class Hub:
                 "agents": agents,
                 "agents_error": agents_error,
                 "usage": collect.usage(),
+                "sessions": self.sessions if self.fresh else [],
+                "sessions_error": self.sessions_error,
                 "tokens": self.tokens if self.fresh else {"loading": True},
                 "projects": [
                     collect.public_project(p, self.github.get(p["path"], {"loading": True})) for p in self.projects
@@ -238,6 +273,19 @@ def create_app() -> FastAPI:
     files = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css"}
     for route, name in files.items():
         app.add_api_route(route, lambda name=name: FileResponse(STATIC / name), response_class=FileResponse)
+
+    @app.get("/trace/{wanted}")
+    async def session_trace(wanted: str):
+        if not trace.PUBLIC_ID.fullmatch(wanted):
+            return JSONResponse({"error": "見つかりません"}, 404)
+        if not hub.fresh:
+            # どのプロジェクトを見せてよいか、まだわからない
+            return JSONResponse({"error": "準備中です。少し待って開き直してください"}, 503)
+        try:
+            found = await hub.trace(wanted)
+        except sqlite3.Error:
+            return JSONResponse({"error": "記録を読めません"}, 503)
+        return JSONResponse(found) if found else JSONResponse({"error": "記録が見つかりません"}, 404)
 
     @app.get("/events")
     async def events():

@@ -20,13 +20,16 @@ import time
 from pathlib import Path
 
 import collect
+import trace
 import usage_db
 import uvicorn
 from fastapi import FastAPI, Request, Response
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 MAX_BODY = 4 * 1024 * 1024
-TICK = 10
+TICK = 5
+EVENTS = {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest",
+          "Stop", "StopFailure", "SubagentStart", "SubagentStop", "SessionEnd"}
 MAX_VALUE = 1e12  # 1 点の値の上限。壊れた値で合計を無限大にしない
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
 
@@ -80,6 +83,23 @@ def registered(cwd: str, projects: list[dict]) -> str | None:
     return None
 
 
+def parse_event(line: str) -> dict | None:
+    """hud-event の 1 行。書きかけなどで壊れた行は None。"""
+    try:
+        e = json.loads(line)
+        at = float(e["at"])
+        session, event = e["session"], e["event"]
+        dur = None if e.get("dur") is None else float(e["dur"])
+        ok = SESSION_ID.fullmatch(session) and event in EVENTS and math.isfinite(at)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
+    if not ok:
+        return None
+    text = {k: str(e.get(k) or "")[:200] for k in ("tool", "tool_use", "agent", "agent_type")}
+    return {"session": session, "at": at, "event": event, "dur": dur, "interrupted": int(e.get("interrupted") is True),
+            "cwd": e.get("cwd"), **text}
+
+
 async def repo_of(cwd: str) -> str | None:
     """worktree を消した後も結びつくよう、元のリポジトリのパスにする。git でなければ cwd のまま。"""
     real = Path(os.path.realpath(cwd))
@@ -112,6 +132,9 @@ class Ingest:
             cwd = json.loads(file.read_text()).get("cwd")
         except (OSError, ValueError, AttributeError):
             return None
+        return await self.place(cwd)
+
+    async def place(self, cwd) -> str | None:
         if not isinstance(cwd, str) or not cwd.startswith("/"):
             return None
         with contextlib.suppress(collect.CollectError):  # 書きかけなら、前の一覧を使う
@@ -132,6 +155,22 @@ class Ingest:
         repos = {s: await self.session_repo(s) or "" for s in {r[1] for r in rows}}
         usage_db.add(self.db, hashlib.sha256(raw).hexdigest(), rows, repos, time.time())
 
+    async def take_events(self) -> None:
+        """hud-event が溜めたイベントを取り込む。
+
+        名前を変えてから次の回で読む。変える直前に開いた hook が、書き終わるのを待つため。
+        """
+        spool = collect.usage_file().parent / "events.jsonl"
+        taken = spool.with_name("events.taken.jsonl")
+        if taken.exists():
+            found = [e for line in taken.read_text(errors="replace").split("\n") if line and (e := parse_event(line))]
+            places = {cwd: await self.place(cwd) or "" for cwd in {e["cwd"] for e in found if isinstance(e["cwd"], str)}}
+            rows = [tuple({**e, "repo": places.get(e["cwd"], "")}[c] for c in trace.COLUMNS) for e in found]
+            trace.add(self.db, rows, time.time())  # 消す前に落ちても、同じ行は 2 度入らない
+            taken.unlink()
+        with contextlib.suppress(FileNotFoundError):
+            spool.rename(taken)
+
     async def tick(self) -> None:
         """動いていた時間を記録し、プロジェクトのわからない分を引き直す。"""
         now = time.time()
@@ -151,6 +190,10 @@ class Ingest:
                 await self.tick()
             except Exception:
                 log.exception("記録を更新できません")
+            try:
+                await self.take_events()
+            except Exception:
+                log.exception("イベントを取り込めません")
             await asyncio.sleep(TICK)
 
 

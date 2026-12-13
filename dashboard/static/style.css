@@ -50,6 +50,7 @@ ul { list-style: none; margin: 0; padding: 0; }
 li { padding: 8px 0; border-top: 1px solid var(--line); }
 li > span, li > a { margin-right: 10px; }
 #agents li { display: grid; grid-template-columns: 5em 1fr auto; gap: 2px 12px; padding: 12px 0; }
+#agents .empty { display: block; }
 #agents .meta { grid-column: 2 / -1; }
 .state { font-weight: 700; }
 .permission, .failed { color: var(--bad); }
@@ -61,6 +62,17 @@ li > span, li > a { margin-right: 10px; }
 time { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .error { color: var(--bad); margin: 8px 0; }
 .empty { margin: 8px 0; }
+#sessions li { padding: 0; }
+#sessions summary { color: inherit; }
+#sessions summary > * { margin-right: 10px; }
+#sessions .name { font-size: 16px; }
+.trace h4 { color: var(--ink); font-variant-numeric: tabular-nums; }
+.trace ul { border-left: 2px solid var(--line); padding-left: 12px; }
+#sessions .trace li { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 6px 0; border: 0; }
+#sessions .trace li.nested { padding-left: 16px; }
+.trace li > span { margin: 0; }
+.trace i { grid-column: 1 / -1; height: 4px; min-width: 2px; max-width: 100%; background: var(--bar); border-radius: 2px; }
+.trace i.bad { background: var(--bad); }
 .tabs { display: flex; gap: 8px; }
 .tabs button { min-height: 44px; padding: 0 18px; font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: 8px; }
 .tabs [aria-pressed=true] { background: var(--band); border-color: var(--band); color: #fff; }

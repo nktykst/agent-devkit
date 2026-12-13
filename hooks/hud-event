@@ -25,7 +25,18 @@ find_claude() {
   printf '0 0'
 }
 
+# 時系列 (設計書 §6.7 の 4c) のために、イベントを 1 行足す。受け口 (agent-devkit-ingest) が取り込んで消す。
+# 受け口が止まっている間に溜まりすぎないよう、上限を超えたら足さない
+trace_event() { # trace_event <payload> <時刻> <dir>
+  local spool=${3%/sessions}/events.jsonl line
+  if [[ $(stat -c %s "$spool" 2>/dev/null || echo 0) -gt ${AGENT_DEVKIT_EVENTS_MAX:-20000000} ]]; then return 0; fi
+  line=$(jq -c --argjson at "$2" '{session: .session_id, at: $at, event: .hook_event_name, cwd, tool: .tool_name,
+    tool_use: .tool_use_id, agent: .agent_id, agent_type, dur: .duration_ms, interrupted: .is_interrupt}' <<<"$1") || return 0
+  printf '%s\n' "$line" >>"$spool"
+}
+
 main() {
+  local now=${EPOCHREALTIME/,/.}
   local mono payload sid event cwd ntype agent tool state dir file tmp project branch root pid start
   # 最初に時刻を取る。async の hook は着く順が入れ替わるので、この時刻の順で並べる
   mono=$(cut -d' ' -f1 /proc/uptime)
@@ -36,6 +47,12 @@ main() {
       | map(tostring | gsub("[\u001f\n]"; " ")) | join("\u001f")' <<<"$payload"
   ) || return 0
   [[ $sid =~ ^[A-Za-z0-9_-]+$ ]] || return 0
+
+  dir=$(hud_dir)
+  mkdir -p "$dir" && chmod 700 "$dir" "${dir%/sessions}" 2>/dev/null
+  # 共有の /tmp に落ちたときに、他人が先に作ったディレクトリへは書かない
+  [[ -O $dir && -O ${dir%/sessions} ]] || return 0
+  if [[ $event != Notification ]]; then trace_event "$payload" "$now" "$dir"; fi
 
   case "$event" in
     UserPromptSubmit) state=working ;;
@@ -58,10 +75,6 @@ main() {
     *) return 0 ;;
   esac
 
-  dir=$(hud_dir)
-  mkdir -p "$dir" && chmod 700 "$dir" "${dir%/sessions}" 2>/dev/null
-  # 共有の /tmp に落ちたときに、他人が先に作ったディレクトリへは書かない
-  [[ -O $dir ]] || return 0
   file=$dir/$sid.json
 
   exec 9>"$dir/$sid.lock"
