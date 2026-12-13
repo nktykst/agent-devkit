@@ -1,0 +1,147 @@
+"""セッションの時系列の単体テスト (設計書 §6.7 の 4c)。作り物のイベントを使う。"""
+
+import asyncio
+import json
+import sys
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_dashboard import Base, server  # noqa: E402
+import ingest  # noqa: E402
+import trace  # noqa: E402
+import usage_db  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+
+def ev(at, event, tool="", use="", agent="", **kw):
+    return {"session": "s", "at": at, "event": event, "tool": tool, "tool_use": use, "agent": agent,
+            "agent_type": "", "dur": None, "interrupted": 0, "repo": "/r", **kw}
+
+
+def brief(turns):
+    return [(t["status"], [(i["name"], i["status"]) for i in t["items"]]) for t in turns]
+
+
+class Build(unittest.TestCase):
+    def test_turns_and_results(self):
+        got = trace.build([
+            ev(0, "SessionStart"), ev(1, "UserPromptSubmit"),
+            ev(2, "PreToolUse", "Bash", "a"), ev(4, "PostToolUse", "Bash", "a", dur=1990),
+            ev(5, "PreToolUse", "Bash", "b"), ev(6, "PostToolUseFailure", "Bash", "b", dur=900),
+            ev(7, "PreToolUse", "Bash", "c"), ev(8, "PostToolUseFailure", "Bash", "c", interrupted=1),
+            ev(9, "Stop"), ev(20, "UserPromptSubmit"), ev(21, "StopFailure")], alive=True)
+        self.assertEqual(brief(got), [("ok", [("Bash", "ok"), ("Bash", "failed"), ("Bash", "interrupted")]), ("failed", [])])
+        self.assertEqual((got[0]["end"], got[0]["items"][0]["dur"], got[0]["items"][0]["wait"]), (9, 1.99, None))
+
+    def test_permission(self):
+        events = [ev(1, "UserPromptSubmit"), ev(2, "PreToolUse", "Bash", "a"), ev(2.1, "PreToolUse", "Edit", "b"),
+                  ev(2.2, "PermissionRequest", "Bash")]
+        self.assertEqual(brief(trace.build(events, True)), [("running", [("Bash", "permission"), ("Edit", "running")])])
+        done = trace.build([*events, ev(32, "PostToolUse", "Bash", "a", dur=5000)], True)[0]["items"][0]
+        self.assertEqual((done["status"], done["dur"], done["wait"]), ("ok", 5.0, 25.0))
+        # 拒否すると結果が来ないまま次へ進む
+        self.assertEqual(brief(trace.build([*events, ev(9, "Stop")], True))[0][1], [("Bash", "none"), ("Edit", "none")])
+
+    def test_subagents(self):
+        events = [ev(1, "UserPromptSubmit"), ev(2, "SubagentStart", agent="x", agent_type="Explore"),
+                  ev(3, "PreToolUse", "Read", "a", "x"), ev(3.5, "PreToolUse", "Bash", "m"), ev(4, "Stop"),
+                  ev(5, "PostToolUse", "Read", "a", "x"), ev(6, "PreToolUse", "Grep", "b", "x"), ev(7, "SubagentStop", agent="x")]
+        got = trace.build(events, True)
+        # 親の応答が終わっても、サブエージェントのツールは閉じない
+        self.assertEqual(brief(got), [("ok", [("Explore", "ok"), ("Read", "ok"), ("Bash", "none"), ("Grep", "none")])])
+        shown = trace.public(events, "p", True)["turns"][0]["items"]
+        self.assertEqual([(i["name"], i["agent"]) for i in shown], [("Explore", 1), ("Read", 1), ("Grep", 1), ("Bash", 0)])
+
+    def test_killed_and_resumed(self):
+        events = [ev(1, "UserPromptSubmit"), ev(2, "PreToolUse", "Bash", "a")]
+        self.assertEqual(brief(trace.build(events, True)), [("running", [("Bash", "running")])])
+        self.assertEqual(brief(trace.build(events, False)), [("none", [("Bash", "none")])])
+        ended = trace.build([*events, ev(3, "SessionEnd"), ev(9, "SessionStart"), ev(10, "UserPromptSubmit")], True)
+        self.assertEqual([t["status"] for t in ended], ["none", "running"])
+
+    def test_orphans_do_not_fail(self):
+        self.assertEqual(trace.build([], False), [])
+        trace.build([ev(1, "PostToolUse", "Bash", "a"), ev(2, "SubagentStop", agent="x"), ev(3, "PermissionRequest", "Bash"),
+                     ev(4, "SessionEnd")], False)
+        self.assertEqual(brief(trace.build([ev(1, "PreToolUse", "Bash", "a")], True)), [("running", [("Bash", "running")])])
+
+    def test_public(self):
+        events = [ev(0, "UserPromptSubmit")] + [ev(i, "PreToolUse", f"t{i}", str(i)) for i in range(1, 400)]
+        got = trace.public(events, None, True)
+        self.assertEqual((got["project"], got["omitted"], len(got["turns"][0]["items"])), ("その他", 99, trace.ITEMS))
+        self.assertNotIn("t399", json.dumps(got))
+        self.assertIn("t399", json.dumps(trace.public(events, "p", True)))
+
+
+class Flow(Base):
+    def spool(self, *events):
+        with (self.w / "run/agent-devkit/events.jsonl").open("a") as f:
+            for e in events:
+                f.write((e if isinstance(e, str) else json.dumps(e)) + "\n")
+
+    def take(self, times=2):
+        async def go():
+            i = ingest.Ingest()
+            for _ in range(times):
+                await i.take_events()
+            i.db.close()
+
+        asyncio.run(go())
+
+    def test_ingest_and_serve(self):
+        shown, secret = self.repo("shown"), self.repo("secret")
+        self.projects(f'[[project]]\nname="shown"\npath="{shown}"\n[[project]]\nname="secret"\npath="{secret}"\ndashboard=false\n')
+        self.command("agent-devkit-hud", json.dumps([{"session_id": "live", "cwd": str(shown), "view": "working", "at": 1}]))
+        now = time.time()
+
+        def made(session, *cwds):
+            for n, cwd in enumerate(cwds):
+                for k, (event, kw) in enumerate((("UserPromptSubmit", {}), ("PreToolUse", {"tool": "mcp__client__q", "tool_use": f"u{n}"}))):
+                    yield {"session": session, "at": now - 100 + n * 10 + k, "event": event, "cwd": str(cwd), **kw}
+
+        self.spool('{"壊れた', "[]", {"session": "../x", "at": 1, "event": "Stop"}, {"session": "old", "at": now - 20 * 86400, "event": "Stop"},
+                   *made("live", shown), *made("hid", secret), *made("moved", secret, shown))
+        self.spool(*made("live", shown))  # 同じ行が 2 度来ても増えない
+        self.take()
+        self.assertEqual([p.name for p in (self.w / "run/agent-devkit").glob("events*")], [])
+        with usage_db.open_rw() as db:
+            self.assertEqual(db.execute("SELECT session, COUNT(*) FROM events GROUP BY 1").fetchall(), [("hid", 2), ("live", 2), ("moved", 4)])
+
+        app = server.create_app()
+        hub = app.state.hub
+        with TestClient(app, base_url="http://127.0.0.1") as c:
+            live, hid, moved = (trace.public_id(s) for s in ("live", "hid", "moved"))
+            self.assertEqual(c.get(f"/trace/{live}").status_code, 503)  # まだ何を見せてよいかわからない
+
+            async def go():
+                await hub.refresh()
+                hub.next_tokens = 0
+                await hub.refresh()
+
+            c.portal.call(go)
+            got = {s["id"]: (s["project"], s["alive"]) for s in hub.payload["sessions"]}
+            self.assertEqual(got, {live: ("shown", True), hid: ("その他", False), moved: ("shown", False)})
+            self.assertEqual(c.get(f"/trace/{live}").json()["turns"][0]["items"][0]["name"], "mcp__client__q")
+            for sid in (hid, moved):
+                body = c.get(f"/trace/{sid}")
+                self.assertEqual((body.status_code, body.json()["project"]), (200, "その他"))
+                self.assertNotIn("client", body.text)
+            for bad in ("0" * 12, "x", "live"):
+                self.assertEqual(c.get(f"/trace/{bad}").status_code, 404)
+
+    def test_late_writer_is_not_lost(self):
+        r = self.repo()
+        self.spool({"session": "s", "at": time.time(), "event": "Stop", "cwd": str(r)})
+        late = (self.w / "run/agent-devkit/events.jsonl").open("a")
+        self.take(1)
+        late.write(json.dumps({"session": "s", "at": time.time(), "event": "SessionEnd", "cwd": str(r)}) + "\n")
+        late.close()
+        self.take(1)
+        with usage_db.open_rw() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone(), (2,))
+
+
+if __name__ == "__main__":
+    unittest.main()

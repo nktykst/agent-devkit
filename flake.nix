@@ -92,7 +92,7 @@
             }
             ''
               cp -r ${./dashboard} dashboard && cp -r ${./tests} tests
-              python -B -m unittest -v tests/test_dashboard.py tests/test_ingest.py
+              python -B -m unittest -v tests/test_dashboard.py tests/test_ingest.py tests/test_trace.py
               node --check dashboard/static/app.js
               touch $out
             '';
