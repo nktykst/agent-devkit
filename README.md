@@ -64,6 +64,23 @@ Claude Code の Channels（research preview）の公式 Discord プラグイン�
    - `agent-devkit-chat attach` で中に入り、`/discord:access pair <コード>` を実行する。
    - 続けて `/discord:access policy allowlist` を実行し、自分以外からのメッセージを受け付けないようにする。
 
+### プロジェクトごとのチャンネル
+
+DM は全体の窓口になる。これとは別に、プロジェクトごとのチャンネルを作り、そのプロジェクトのディレクトリで動く Claude と話せる。会話の文脈は、プロジェクトの間で混ざらない。
+
+1. **プロジェクトを足す:** `agent-devkit-chat add ~/src/<プロジェクト>`。一覧は `~/.config/agent-devkit/projects.toml` にあり、`discord = true` のものが対象になる。
+2. **チャンネルを作る:** `agent-devkit-chat sync`。
+   - Discord の `projects` カテゴリの下にチャンネルを作り、プロジェクトごとに Claude を起動する。
+   - ボットに「チャンネルの管理」の権限が要る。無ければ、招待し直すための URL が出る。
+3. **最初の 1 回だけ:** `agent-devkit-chat attach <プロジェクト>` で中に入り、ディレクトリの信頼を承認する。
+4. チャンネルで、ふつうに話しかける（メンションは要らない）。
+
+- **外す:** 一覧の `discord` を `false` にして `sync` する。Claude は止まり、チャンネルは残る。
+- **会話をやり直す:** `~/.local/state/agent-devkit/chat/projects/<名前>/session` を消し、サービスを起動し直す。
+- **許可の確認:** プロジェクトの Claude が許可を求めたときは、Discord には出ない（公式プラグインの許可のボタンは DM にしか送られず、DM は全体の窓口だけが受けるため）。`agent-devkit-chat attach <プロジェクト>` で答える。
+- **全体の窓口の許可のボタン:** プロジェクトの Claude も同じボットで接続しているので、ボタンを押すと「Not authorized.」と出ることがある。許可そのものは全体の窓口に届く。
+- **チャンネルを見られる人:** サーバーに他の人がいれば、その人もチャンネルの会話を読める（話しかけても受け付けない）。自分だけのサーバーで使う。
+
 **動き**
 - **起動と再起動:** systemd のユーザーサービス `agent-devkit-chat` が、専用の tmux サーバーの中で `claude --channels plugin:discord@claude-plugins-official` を動かす。claude が終わったら起動し直す。5 分もたずに終わるのが続くときは、待ち時間を最大 30 分まで延ばす（journal に `agent-devkit-chat` として出る）。
 - **会話の続き:** 前の会話があれば `--continue` で続ける。
