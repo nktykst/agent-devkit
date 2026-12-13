@@ -30,7 +30,7 @@ AI コーディングエージェント（Claude Code）と開発するための
 | スマホから（プロジェクトごと） | **Discord のチャンネル 1 つに、Claude のセッションを 1 つ割り当てる**。プロジェクトのディレクトリで動かし、文脈を混ぜない。対象は `projects.toml`（§6.4 と同じ一覧）に `discord = true` と書いたものだけ。全部のセッションが同じボットで接続するので、Discord のイベントは全部に届く。プラグインの状態（`DISCORD_STATE_DIR`）をセッションごとに分け、`access.json` でチャンネルと送信者を絞る。プロジェクトのセッションは DM を受けない（受けると、1 通の DM で全部が動く）。その代わり、許可のボタンも届かない（公式プラグインは DM にしか送らない）。プラグインは user scope に入れたうえで無効にしておき、`--settings` でその起動だけ有効にする（普段のセッションではボットを動かさない）。プロジェクトの中には何も置かない。会話は専用の ID で続け（`--session-id` / `--resume`）、手で開いたセッションを拾わない。同じ作業ツリーを手元のセッションと取り合わないよう、変更は git worktree で行うよう指示する（強制はしない） |
 | スマホから（自動） | `projects.toml` の `discord_auto` に書いた場所の直下を 1 分おきに調べ（systemd の timer）、git リポジトリと worktree の増減をチャンネルに反映する。名前はパスごとに最初の 1 回で決め、ブランチを切り替えても変えない。対象から外れたチャンネルは、消さずに `archive` カテゴリへ移す。隠しディレクトリの中、ホームの外、detached の worktree は、エージェントの一時的なものとみなして除く（チャンネルの Claude が worktree を作るたびに、次の Claude が起動するのを防ぐ）。探す場所が見えない、空に見えるときは、消えたとみなさずに失敗させる。git が失敗するリポジトリは、前回見つけたものをそのまま使い、ほかのリポジトリを巻き込まない。フォルダの信頼は自動で承認しない。中身を見ずに clone したリポジトリの設定や hook を、そのまま動かさないため。worktree は元のリポジトリの信頼を引き継ぎ、Claude Code は確認を出さない（実機で確認）。そこで、本体に無いコミットを含む worktree は、本人が `allow` するまで動かさない。確かめるのは最初に動かす直前までで、その後に取り込んだコミットは守らない |
 | 通知 | Claude Code の hook（入力待ち・完了・verify の打ち切り）から Discord の webhook に送る。席を離れていても、待たせていることに気づける |
-| アプリの公開 | アプリは `127.0.0.1` だけで待ち受け、**`tailscale serve` で tailnet に HTTPS で出す**。iPhone の Safari でも secure context になり、Service Worker やカメラなどを実機で試せる。ufw にポートの範囲を開ける必要もない。worktree ごとに **HTTPS のポートを分ける**（path で分けると、ルートのパスを前提にしたアプリが壊れるため）。使えるポートの制限は、実装のときに今のバージョンで確かめる。worktree を消すときは serve の設定も消す（`just preview-stop`）。前提として、一般ユーザーが serve を実行できるよう operator の設定と、tailnet の MagicDNS・HTTPS 証明書の有効化が要る（home-infra で行う）。HTTPS の証明書を発行すると、tailnet のホスト名が Certificate Transparency のログに載る |
+| アプリの公開 | アプリは `127.0.0.1` だけで待ち受け、**`tailscale serve` で tailnet に HTTPS で出す**。iPhone の Safari でも secure context になり、Service Worker やカメラなどを実機で試せる。ufw にポートの範囲を開ける必要もない。worktree ごとに **HTTPS のポートを分ける**（path で分けると、ルートのパスを前提にしたアプリが壊れるため）。使えるポートの制限は、実装のときに今のバージョンで確かめる。worktree を消すときは serve の設定も消す（自動の片付け）。前提として、一般ユーザーが serve を実行できるよう operator の設定と、tailnet の MagicDNS・HTTPS 証明書の有効化が要る（home-infra で行う）。HTTPS の証明書を発行すると、tailnet のホスト名が Certificate Transparency のログに載る |
 | Docker | `ports:` は必ず `127.0.0.1:` に bind する。Docker が公開したポートは ufw を通らず、LAN 全体に出てしまうため。雛形と検査（`just verify` の lint）で守る。書き換えられない仕事の案件や `docker run -p` に備えて、ホスト側でも dockerd の既定の bind 先を `127.0.0.1` にする（home-infra） |
 
 ## 2. 認証情報
@@ -110,7 +110,16 @@ AI コーディングエージェント（Claude Code）と開発するための
    - 配信: **管制ダッシュボード（§6）の worktree の画面で見る**。証拠のための別の画面は作らない。`.evidence/<branch>/` には `manifest.json`（作った時刻、commit、木のハッシュ、項目の一覧）を置き、ダッシュボードはそれを読んで並べる。`.evidence/` は雛形の `.gitignore` に入れる（入れないと、証拠を書くだけで木のハッシュが変わる）
 3. **独立したレビュー**: 実装の文脈を持たないサブエージェントに、diff・設計書・証拠だけを渡してレビューさせる
 4. **人のレビュー**: ダッシュボードの worktree の画面で証拠を見てから、tmux の中のレビュー用 TUI で diff に行ごとのコメントを付け、そのまま Claude に返す
-5. **実機での確認**（Web）: `just preview` で worktree ごとにアプリを起動し、URL を Discord に通知する。URL は `$XDG_STATE_HOME/agent-devkit/preview/` に worktree ごとに記録し、ダッシュボードの worktree の画面にも出す。`just preview-stop` で記録も消す。iPhone で実際に触って確かめる
+5. **実機での確認**（Web）: `just preview` で worktree ごとにアプリを起動し、URL を出す。Discord から頼まれたときは、頼まれたチャンネルに Claude が URL を返す。URL は `$XDG_STATE_HOME/agent-devkit/preview/` に worktree ごとに記録し、ダッシュボードの worktree の画面にも出す。止めたら公開もやめる（データも消すときは `agent-devkit-preview down --volumes`）。iPhone で実際に触って確かめる
+
+**プレビューの作り（`agent-devkit-preview`）:**
+- 経路は、ブラウザ → `tailscale serve`（HTTPS）→ Caddy（`127.0.0.1`）→ アプリ（`127.0.0.1`）。ポートは 9100〜9199 から worktree ごとに割り当て、次も同じものを使う。
+- Caddy が `Host`、`Origin`、`Referer`、`Location` を書き換え、アプリからは `localhost` で開いているように見せる。`Origin` は、そのプレビュー自身の URL のときだけ書き換えるので、よそのページからの要求を断るアプリの守りは残る。
+- Compose は `docker compose config` の結果を書き換えて使う。コンテナ名、ネットワーク名、ボリューム名、イメージ名を worktree ごとに分け、見せるもの以外の `ports` を外す。`network_mode: host`、`external` のネットワークとボリューム、外のコンテナへの参照、場所を固定したボリュームがあれば起動しない。bind mount は分かれないが、データベースの既知の置き場所だけは専用のボリュームに替える。
+- `justfile` が無くても使えるよう、独立したコマンドにする。`justfile` を置くプロジェクトでは、`just preview` からこれを呼ぶ。
+- 2 分おきの片付けで、止まったアプリの公開をやめる。アプリのポートは OS が一時的に配る範囲の外（19100〜19199）にし、空いたポートを別のものが使って公開されるのを防ぐ。
+- データを消すのは、元のリポジトリの `git worktree list` から消えたときか、14 日続けて見えないときだけ。移動の途中やディスクが見えないだけのときは、止めるだけにする。
+- 操作は worktree ごとに 1 つずつ。途中で止められたら、動きかけのものを片付ける。
 
 ### 3.3 Playwright の固定
 dev ホストの Ubuntu は Playwright の公式サポートの範囲外になることがあるので、ブラウザは npm で入れず、**nixpkgs の `playwright-driver.browsers` を使う**。npm の `@playwright/test` は、それと同じバージョンに固定する。雛形でこの組み合わせを決めておく。
