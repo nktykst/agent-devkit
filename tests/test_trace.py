@@ -72,6 +72,16 @@ class Build(unittest.TestCase):
         got = trace.build([ev(1, "UserPromptSubmit"), ev(10, "PreToolUse", "Bash", "a"), ev(7200, "UserPromptSubmit")], True)
         self.assertEqual((got[0]["end"], got[0]["status"], got[0]["items"][0]["end"]), (10, "none", 10))
 
+    def test_escape_then_exit(self):
+        got = trace.build([ev(1, "UserPromptSubmit"), ev(10, "PreToolUse", "Bash", "a"), ev(7200, "SessionEnd")], False)
+        self.assertEqual((got[0]["end"], got[0]["status"], got[0]["items"][0]["end"]), (10, "none", 10))
+
+    def test_prompt_before_resume(self):
+        got = trace.build([ev(1, "UserPromptSubmit"), ev(2, "SubagentStart", agent="x", agent_type="Explore"), ev(3, "PreToolUse", "Read", "a", "x"),
+                           ev(900, "UserPromptSubmit"), ev(900.01, "SessionStart", source="resume"), ev(901, "PreToolUse", "Bash", "b")], True)
+        self.assertEqual(brief(got), [("none", [("Explore", "none"), ("Read", "none")]), ("running", [("Bash", "running")])])
+        self.assertEqual({i["end"] for i in got[0]["items"]}, {3})
+
     def test_resume_after_kill(self):
         before = [ev(1, "UserPromptSubmit"), ev(2, "SubagentStart", agent="x", agent_type="Explore"), ev(3, "PreToolUse", "Read", "a", "x")]
         got = trace.build([*before, ev(900, "SessionStart", source="resume"), ev(901, "UserPromptSubmit")], True)
@@ -171,6 +181,13 @@ class Flow(Base):
         self.assertEqual(trace.project_of({"/parent", "/b"}, "/b", shown), "b")
         self.assertIsNone(trace.project_of({"/parent/secret"}, "/parent/secret", shown))
         self.assertIsNone(trace.project_of({"/parent", ""}, "/parent", shown))
+
+    def test_names_of_worktrees(self):
+        hub = server.Hub()
+        hub.listed = [{"path": "/bare", "hidden": False}, {"path": "/wt2", "hidden": False}, {"path": "/secret", "hidden": True}]
+        hub.projects = [{"path": "/bare", "name": "bare", "worktrees": [{"path": "/wt1"}, {"path": "/wt2"}, {"path": "/secret"}]},
+                        {"path": "/wt2", "name": "own", "worktrees": []}]
+        self.assertEqual(hub.shown(), {"/bare": "bare", "/wt1": "bare", "/wt2": "own"})
 
     def test_bad_lines_do_not_block(self):
         r, now = self.repo(), time.time()

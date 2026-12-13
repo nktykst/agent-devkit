@@ -154,6 +154,7 @@ function session(s) {
   if (s.none) return el("li", { className: s.error ? "error" : "empty", textContent: s.none });
   const key = `session:${s.id}`;
   const box = el("div");
+  if (traces.has(s.id)) box.append(traceView(traces.get(s.id))); // 描き直しで高さが変わると、読んでいる位置が跳ねる
   const d = details(key, "", box);
   d.firstChild.append(...[
     el("span", { className: "name", textContent: s.project }), s.alive ? el("span", { className: "ok", textContent: "動作中" }) : null, ago(s.end),

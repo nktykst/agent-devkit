@@ -94,6 +94,7 @@ def build(events: list[dict], alive: bool) -> list[dict]:
     early_results: dict[str, dict] = {}  # 始まりより先に並んだ結果
     early_asks: list[dict] = []  # 始まりより先に並んだ許可の確認
     last = 0.0  # 直前のイベントの時刻
+    paused = 0.0  # 最後の指示の、直前のイベントの時刻
 
     def current(at: float) -> dict:
         if not turns:
@@ -130,10 +131,19 @@ def build(events: list[dict], alive: bool) -> list[dict]:
         at, event, agent = e["at"], e["event"], e["agent"] or ""
         if event == "SessionStart":
             # kill や電源オフの後の再開では、前の SessionEnd が無い。compact は作業の途中でも来る
-            if e["source"] != "compact" and turns and at - turns[-1]["start"] > JITTER:
-                close_all(last)
+            if e["source"] != "compact" and turns:
+                if at - turns[-1]["start"] > JITTER:
+                    close_all(last)
+                else:  # 再開の直後の指示が、先に並んだ。その指示より前のものだけを閉じる
+                    began = turns[-1]["start"]
+                    for item in (*tools.values(), *agents.values()):
+                        if item["end"] is None and item["start"] < began:
+                            item.update(status="none", end=max(paused, item["start"]))
+                    for a in [a for a, item in agents.items() if item["end"] is not None]:
+                        del agents[a]
         elif event == "UserPromptSubmit":
             # Esc の中断には Stop が来ない。次の指示までの放置を含めないよう、最後に動いた時刻で閉じる
+            paused = last
             drop("", last)
             close_turn(last)
             turns.append({"start": at, "end": None, "status": "running", "items": []})
@@ -178,7 +188,7 @@ def build(events: list[dict], alive: bool) -> list[dict]:
             if item := agents.pop(agent, None):
                 item.update(status="ok", end=at)
         elif event == "SessionEnd":
-            close_all(at)
+            close_all(last)  # 中断してから終了するまでの放置を含めない
         last = at
 
     if not alive:  # kill や電源オフでは SessionEnd が来ない
