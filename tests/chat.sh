@@ -19,11 +19,20 @@ ST="$HOME/.local/state/agent-devkit/chat"
 TOML="$HOME/.config/agent-devkit/projects.toml"
 HUB="$HOME/.claude/channels/discord"
 echo 'DISCORD_BOT_TOKEN=secret-token' >"$HUB/.env"
-echo '{"plugins":{"discord@claude-plugins-official":[{"scope":"user"}]}}' >"$HOME/.claude/plugins/installed_plugins.json"
+echo '{"plugins":{"discord@claude-plugins-official":[{"scope":"local"}]}}' >"$HOME/.claude/plugins/installed_plugins.json"
+echo '{"keep":1}' >"$HOME/.claude/settings.json"
 
 fake() { printf '#!%s\n' "$(command -v bash)" >"$BIN/$1"; cat >>"$BIN/$1"; chmod +x "$BIN/$1"; }
 # 呼ばれた引数と環境を残して、動き続ける
 fake claude <<'EOF'
+if [[ $1 == plugin ]]; then # 本物と同じく、入れると普段のセッションでも有効になる
+  echo "$*" >>"$HOME/plugin.calls"
+  on=true
+  [[ $2 == disable ]] && on=false
+  echo '{"plugins":{"discord@claude-plugins-official":[{"scope":"user"}]}}' >"$HOME/.claude/plugins/installed_plugins.json"
+  echo "{\"enabledPlugins\":{\"discord@claude-plugins-official\":$on}}" >"$HOME/.claude/settings.json"
+  exit 0
+fi
 jq -nc --arg s "${DISCORD_STATE_DIR:-}" --arg d "$PWD" '{state: $s, cwd: $d, args: $ARGS.positional}' --args -- "$@" >>"$HOME/claude.jsonl"
 exec sleep 300
 EOF
@@ -31,6 +40,7 @@ EOF
 fake getent <<<'exit 0'
 fake sleep <<'EOF'
 [[ $1 == 300 ]] && exec tail -f /dev/null
+echo "$1" >>"$HOME/sleeps"
 exit 0
 EOF
 # 偽の API: チャンネルの一覧を $HOME/remote.json に持つ
@@ -74,7 +84,8 @@ wait_calls() { local _; for _ in $(seq 100); do [[ $(wc -l <"$HOME/claude.jsonl"
 start() { AGENT_DEVKIT_CHAT_UNIT=1 "$CHAT" start; }
 
 # 一覧
-eq "一覧が空なら sync は失敗する" 1 "$(rc "$CHAT" sync)"
+eq "一覧が空なら sync は何もしない" 0 "$(rc "$CHAT" sync)"
+eq "全体の窓口の名前は使えない" 1 "$(rc "$CHAT" add "$HOME/src/beta" hub)"
 "$CHAT" add "$HOME/src/alpha" >/dev/null
 "$CHAT" add "$HOME/src/alpha" >/dev/null
 eq "同じプロジェクトは 2 回足さない" 1 "$(grep -c '^name' "$TOML")"
@@ -98,9 +109,15 @@ echo '[{"id":"900","name":"srv"}]' >"$HOME/guilds.json"
 
 # チャンネルの作成
 eq "sync" 0 "$(rc "$CHAT" sync)"
+eq "プラグインを user scope に入れる" "plugin install discord@claude-plugins-official --scope user" "$(head -n1 "$HOME/plugin.calls")"
+enabled() { jq '.enabledPlugins["discord@claude-plugins-official"]' "$HOME/.claude/settings.json"; }
+eq "普段のセッションでは有効にしない" false "$(enabled)"
+echo '{"enabledPlugins":{"discord@claude-plugins-official":true}}' >"$HOME/.claude/settings.json" # 入れた直後に中断した
 eq "カテゴリとチャンネルを作る (discord = true のものだけ)" "projects alpha beta" "$(jq -r '[.[].name] | join(" ")' "$HOME/remote.json")"
 eq "チャンネルはカテゴリの下" "100 100" "$(jq -r '[.[1:][].parent_id] | join(" ")' "$HOME/remote.json")"
 "$CHAT" sync >/dev/null
+eq "有効なまま残っていれば、次の sync で無効にする" false "$(enabled)"
+eq "2 回目の sync では入れ直さない" 1 "$(grep -c install "$HOME/plugin.calls")"
 eq "2 回目の sync では作らない" 3 "$(jq length "$HOME/remote.json")"
 jq '.[1].name = "renamed"' "$HOME/remote.json" >"$W/t" && mv "$W/t" "$HOME/remote.json"
 "$CHAT" sync >/dev/null
@@ -113,7 +130,11 @@ eq "トークンを curl の引数に出さない" 0 "$(grep -c secret-token "$H
 # 起動
 start
 wait_calls 3
-eq "プロジェクトごとにウィンドウを作る" alpha,beta "$(wins)"
+eq "全体の窓口と、プロジェクトごとのウィンドウを作る" alpha,beta,hub "$(wins)"
+eq "どのセッションも Discord のチャンネルを受ける" 3 "$(calls 'map(select(.args[:2] == ["--channels", "plugin:discord@claude-plugins-official"])) | length')"
+eq "接続の時間をずらす" "0 14 7" "$(sort "$HOME/sleeps" | paste -sd' ')"
+eq "Discord への返事は許可なしでできる" 1 "$(calls 'map(select(.cwd | endswith("/alpha")))[0].args as $a | $a[($a | index("--allowedTools")) + 1]' | grep -c 'mcp__plugin_discord_discord__reply,')"
+eq "状態のディレクトリは 700" 700 "$(stat -c %a "$ST/projects/alpha/discord")"
 eq "全体の窓口は既定の状態を使う" "" "$(calls 'map(select(.cwd | endswith("/workspace")))[0].state')"
 eq "プロジェクトは分けた状態を使う" "$ST/projects/alpha/discord" "$(calls 'map(select(.cwd | endswith("/alpha")))[0].state')"
 eq "プラグインはその起動だけで有効にする" true "$(calls 'map(select(.cwd | endswith("/alpha")))[0].args as $a | $a[($a | index("--settings")) + 1] | fromjson | .enabledPlugins["discord@claude-plugins-official"]')"
@@ -134,14 +155,32 @@ eq "2 回目からは --resume で同じ会話を続ける" "$sid" "$(calls 'map
 mkdir -p "$HOME/src/gamma"
 "$CHAT" add "$HOME/src/gamma" >/dev/null
 "$CHAT" sync >/dev/null
-eq "足したものだけ起動する" alpha,beta,gamma "$(wins)"
+eq "足したものだけ起動する" alpha,beta,gamma,hub "$(wins)"
 wait_calls 4
 eq "動いているものは起動し直さない" 4 "$(wc -l <"$HOME/claude.jsonl")"
 sed -i '/"beta"/,/discord/ s/discord = true/discord = false/' "$TOML"
 "$CHAT" sync >/dev/null
-eq "外したものは閉じる" alpha,gamma "$(wins)"
-eq "全体の窓口は閉じない" 3 "$(tmux -L agent-devkit-chat list-windows -t chat | wc -l)"
-"$CHAT" stop
+eq "外したものは閉じる (全体の窓口は閉じない)" alpha,gamma,hub "$(wins)"
+eq "外したもののトークンの複製は消す" no "$([[ -e $ST/projects/beta/discord/.env ]] && echo yes || echo no)"
+"$CHAT" add "$HOME/src/beta" >/dev/null
+eq "false にしたものを add しても二重に書かない" 1 "$(grep -c '"beta"' "$TOML")"
+echo '{"dmPolicy":"allowlist","allowFrom":[]}' >"$HUB/access.json"
+eq "本人の登録を外すと sync は失敗し" 1 "$(rc "$CHAT" sync)"
+eq "プロジェクトは止まる" hub "$(wins)"
+echo '{"dmPolicy":"allowlist","allowFrom":["42"]}' >"$HUB/access.json"
+"$CHAT" sync >/dev/null
+eq "登録し直せば戻る" alpha,gamma,hub "$(wins)"
+sed -i 's/discord = true/discord = false/' "$TOML"
+eq "最後の 1 つを外しても sync は成功し" 0 "$(rc "$CHAT" sync)"
+eq "全部止まる" hub "$(wins)"
+
+# 全体の窓口だけが終わったとき
+sed -i 's/discord = false/discord = true/' "$TOML"
+"$CHAT" sync >/dev/null
+eq "(準備) プロジェクトが動いている" alpha,beta,gamma,hub "$(wins)"
+tmux -L agent-devkit-chat kill-window -t chat:hub
+for _ in $(seq 50); do "$CHAT" status >/dev/null || break; command sleep 0.1; done
+eq "サーバーごと終わる (systemd が起動し直す)" stopped "$("$CHAT" status || true)"
 
 # 一覧が壊れているとき
 echo '[[[broken' >"$TOML"
