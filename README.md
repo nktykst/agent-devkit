@@ -42,6 +42,22 @@ tmux の下の帯に、Claude Code のエージェントの数（作業中、許
 
 `install.sh` が Claude Code の hook と statusLine を足す。元の statusLine は `~/.config/agent-devkit/statusline-chain` に退避し、続けて呼ぶ。使用率は、どれかのセッションが応答したときに更新される。workspace は `AGENT_DEVKIT_WORKSPACES`（空白区切り）で変えられる。
 
+## 管制ダッシュボード
+
+全エージェントの状態、プランの使用率、プロジェクトごとの worktree・PR・Issue・CI・`just verify` の結果を 1 画面で見る（設計書 §6）。見るだけで、操作はできない。
+
+`install.sh` を実行すると、systemd のユーザーサービス `agent-devkit-dashboard` が `http://127.0.0.1:8790` で動く。iPhone から見るには、dev ホストで 1 回だけ次を実行し、表示された URL を開く。
+
+```bash
+sudo tailscale serve --bg --https=8790 http://127.0.0.1:8790
+```
+
+- **出すプロジェクト:** `~/.config/agent-devkit/projects.toml` の `[[project]]`（`name` と `path`）。出したくないものには `dashboard = false` を書く。
+- **`tailscale serve` の前に見直す:** 一覧は Discord の機能と共用で、登録済みのものは既定で全部出る。仕事の案件など、見えて困るものを先に外す。
+- **リストに無いプロジェクト:** セッションだけを「その他」として出す。名前、ブランチ、ツール名は出さない。
+- **見える範囲:** tailnet の全端末から見える。ブランチ名、commit・Issue・PR の題名が出る。
+- **GitHub の情報:** `gh` のログインを使い、画面を開いている間だけ 5 分おきに取る。
+
 ## スマホの Discord から話しかける
 
 Claude Code の Channels（research preview）の公式 Discord プラグインを使い、dev ホストの Claude Code に Discord の DM で話しかける。進み具合を聞いたり、次の作業を言葉で頼んだりするためのもので、コマンドは PC から打つ。dev ホストから Discord へ外向きにつなぐだけなので、ポートは開けない。
