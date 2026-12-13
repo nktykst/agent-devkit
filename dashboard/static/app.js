@@ -31,7 +31,7 @@ function ago(epoch) {
 }
 
 function link(url, text) {
-  if (!/^https:\/\/github\.com\//.test(url)) return el("span", { textContent: text });
+  if (!/^https:\/\/(github\.com|[a-z0-9.-]+\.ts\.net:\d+)\//.test(url)) return el("span", { textContent: text });
   return el("a", { href: url, textContent: text, target: "_blank", rel: "noopener noreferrer" });
 }
 
@@ -198,7 +198,9 @@ function worktree(project, w) {
     w.dirty ? el("span", { className: "meta", textContent: `未コミット ${w.dirty}` }) : null,
     v ? el("span", { className: v.ok ? "ok" : "failed", textContent: verifyText(v, w.branch) })
       : el("span", { className: "meta", textContent: w.verify ? "verify の記録なし" : "verify の記録を読めません" }),
-    v ? ago(Date.parse(v.time) / 1000) : null);
+    v ? ago(Date.parse(v.time) / 1000) : null,
+    w.preview?.running ? link(w.preview.url, "画面を開く") : null,
+    w.preview && !w.preview.running ? el("span", { className: "meta", textContent: "プレビューは停止中" }) : null);
   if (history.length > 1) {
     li.append(details(`verify:${project}:${w.name}`, `verify の履歴 (${history.length})`,
       el("ul", {}, ...history.map((r) => el("li", {},

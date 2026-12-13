@@ -148,12 +148,30 @@ def read_verify(root: str) -> list[dict] | None:
     return found
 
 
+async def preview_info(root: str) -> dict | None:
+    """agent-devkit-preview が残した記録。URL と、アプリが動いているか。"""
+    base = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+    file = Path(base) / "agent-devkit" / "preview" / f"{hashlib.sha256(root.encode()).hexdigest()[:12]}.json"
+    try:
+        p = json.loads(file.read_text())
+        url, ports = str(p["url"]), (int(p["port"]), int(p["app_port"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    for port in ports:  # 中継とアプリの両方
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 1)
+            writer.close()
+        except (OSError, TimeoutError, OverflowError):
+            return {"url": url, "running": False}
+    return {"url": url, "running": True}
+
+
 async def worktree_info(wt: dict) -> dict:
     try:
         dirty = (await git(wt["path"], "status", "--porcelain")).count("\n")
     except CollectError:
         dirty = None  # 1 つの失敗で、ほかの worktree まで消さない
-    return {**wt, "dirty": dirty, "verify": read_verify(wt["path"])}
+    return {**wt, "dirty": dirty, "verify": read_verify(wt["path"]), "preview": await preview_info(wt["path"])}
 
 
 async def project_info(project: dict) -> dict:
@@ -356,6 +374,7 @@ def public_project(info: dict, gh: dict | None) -> dict:
                 "branch": w["branch"],
                 "dirty": w["dirty"],
                 "verify": w["verify"],
+                "preview": w["preview"],
             }
             for w in info["worktrees"]
         ],

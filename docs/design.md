@@ -112,6 +112,13 @@ AI コーディングエージェント（Claude Code）と開発するための
 4. **人のレビュー**: ダッシュボードの worktree の画面で証拠を見てから、tmux の中のレビュー用 TUI で diff に行ごとのコメントを付け、そのまま Claude に返す
 5. **実機での確認**（Web）: `just preview` で worktree ごとにアプリを起動し、URL を Discord に通知する。URL は `$XDG_STATE_HOME/agent-devkit/preview/` に worktree ごとに記録し、ダッシュボードの worktree の画面にも出す。`just preview-stop` で記録も消す。iPhone で実際に触って確かめる
 
+**プレビューの作り（`agent-devkit-preview`）:**
+- 経路は、ブラウザ → `tailscale serve`（HTTPS）→ Caddy（`127.0.0.1`）→ アプリ（`127.0.0.1`）。ポートは 9100〜9199 から worktree ごとに割り当て、次も同じものを使う。
+- Caddy が `Host`、`Origin`、`Referer`、`Location` を書き換え、アプリからは `localhost` で開いているように見せる。`Origin` は、そのプレビュー自身の URL のときだけ書き換えるので、よそのページからの要求を断るアプリの守りは残る。
+- Compose は `docker compose config` の結果を書き換えて使う。コンテナ名、ネットワーク名、ボリューム名、イメージ名を worktree ごとに分け、見せるもの以外の `ports` を外す。`network_mode: host` と、`external` のネットワークとボリュームがあれば起動しない。
+- `justfile` が無くても使えるよう、独立したコマンドにする。`just preview` はこれを呼ぶ。
+- worktree が消えたら、10 分おきの片付けでコンテナ、データ、イメージ、公開の設定を消す。
+
 ### 3.3 Playwright の固定
 dev ホストの Ubuntu は Playwright の公式サポートの範囲外になることがあるので、ブラウザは npm で入れず、**nixpkgs の `playwright-driver.browsers` を使う**。npm の `@playwright/test` は、それと同じバージョンに固定する。雛形でこの組み合わせを決めておく。
 

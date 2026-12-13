@@ -1,0 +1,252 @@
+"""agent-devkit-preview の単体テスト。docker、tailscale、systemd は作り物に置き換える。"""
+
+import http.server
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "preview"))
+import preview  # noqa: E402
+
+MODEL = {
+    "name": "x",
+    "services": {
+        "db": {"container_name": "fixed_db", "image": "mysql", "ports": [{"target": 3306, "published": "4306", "protocol": "tcp"}]},
+        "web": {"container_name": "fixed_web", "image": "app:latest", "build": {"context": "/r"}, "restart": "always",
+                "ports": [{"target": 8000, "published": "8000", "protocol": "tcp"}], "networks": {"link": None}},
+    },
+    "networks": {"link": {"name": "fixed-net"}},
+    "volumes": {"data": {"name": "x_data"}, "none": None},
+}
+
+
+class Compose(unittest.TestCase):
+    def test_choose(self):
+        self.assertEqual(preview.choose_service(MODEL, None), ("web", 8000))  # DB は候補にしない
+        self.assertEqual(preview.choose_service(MODEL, "web"), ("web", 8000))
+        self.assertEqual(preview.choose_service(MODEL, "web:5173"), ("web", 5173))
+        two = {"services": {**MODEL["services"], "api": {"ports": [{"target": 9000}]}}}
+        for model, wanted in ((two, None), (MODEL, "nope"), (MODEL, "web:x"), ({"services": {"a": {}}}, None)):
+            with self.assertRaises(preview.PreviewError):
+                preview.choose_service(model, wanted)
+
+    def test_transform(self):
+        got = preview.transform(MODEL, "p1", "web", 8000, 40000)
+        self.assertNotIn("ports", got["services"]["db"])
+        self.assertEqual([(p["host_ip"], p["published"], p["target"]) for p in got["services"]["web"]["ports"]], [("127.0.0.1", "40000", 8000)])
+        for s in got["services"].values():
+            self.assertFalse({"container_name", "restart"} & set(s))
+        self.assertNotIn("image", got["services"]["web"])
+        self.assertEqual(got["services"]["db"]["image"], "mysql")
+        self.assertEqual((got["name"], got["networks"]["link"]["name"], got["volumes"]["data"]["name"], got["volumes"]["none"]["name"]),
+                         ("p1", "p1_link", "p1_data", "p1_none"))
+        self.assertIn("ports", MODEL["services"]["db"])  # 元は変えない
+
+    def test_refuses(self):
+        for change in ({"volumes": {"d": {"external": True, "name": "shared"}}}, {"networks": {"n": {"external": True}}},
+                       {"services": {"web": {"network_mode": "host"}}}):
+            with self.assertRaises(preview.PreviewError):
+                preview.transform({**MODEL, **change}, "p", "web", 1, 2)
+
+
+class Ports(unittest.TestCase):
+    def test_pick(self):
+        free = next(p for p in preview.PORTS if preview.can_bind(p))
+        self.assertEqual(preview.pick_port(None, set()), free)
+        self.assertEqual(preview.pick_port(9150, set()), 9150)
+        self.assertNotEqual(preview.pick_port(9150, {9150}), 9150)
+        self.assertIn(preview.pick_port(80, set()), preview.PORTS)
+        with self.assertRaises(preview.PreviewError):
+            preview.pick_port(None, set(preview.PORTS))
+
+    def test_open_to_others(self):
+        for addr, expected in (("127.0.0.1", False), ("0.0.0.0", True)):
+            with socket.socket() as s:
+                s.bind((addr, 0))
+                s.listen()
+                self.assertEqual(preview.open_to_others(s.getsockname()[1]), expected)
+
+
+class App(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(302 if self.path == "/go" else 200)
+        self.send_header("Location", f"http://localhost:{self.server.server_port}/next")
+        self.end_headers()
+        self.wfile.write(json.dumps({k.lower(): v for k, v in self.headers.items()}).encode())
+
+    def log_message(self, *_):
+        pass
+
+
+class Proxy(unittest.TestCase):
+    def test_looks_like_localhost(self):
+        app = http.server.ThreadingHTTPServer(("127.0.0.1", 0), App)
+        threading.Thread(target=app.serve_forever, daemon=True).start()
+        self.addCleanup(app.server_close)
+        self.addCleanup(app.shutdown)
+        port, host = preview.free_port(), "dev.example.ts.net"
+        with tempfile.TemporaryDirectory() as d:
+            conf = Path(d) / "c"
+            conf.write_text(preview.caddyfile(host, port, app.server_port))
+            caddy = subprocess.Popen(["caddy", "run", "--adapter", "caddyfile", "--config", str(conf)], env={**os.environ, "HOME": d},
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(caddy.wait)
+            self.addCleanup(caddy.terminate)
+            for _ in range(100):
+                if not preview.can_bind(port):
+                    break
+                time.sleep(0.1)
+
+            class Stay(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *_):
+                    return None
+
+            def get(path="/", **headers):
+                r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={"Host": f"{host}:{port}", **headers})
+                try:
+                    return urllib.request.build_opener(Stay).open(r, timeout=5)
+                except urllib.error.HTTPError as e:
+                    return e
+
+            outside, inside = f"https://{host}:{port}", f"localhost:{app.server_port}"
+            seen = json.load(get(Origin=outside, Referer=f"{outside}/a"))
+            self.assertEqual((seen["host"], seen["x-forwarded-host"], seen["origin"], seen["referer"]),
+                             (inside, inside, f"http://{inside}", f"http://{inside}/a"))
+            for other in ("https://evil.example", f"{outside}0", f"https://{host}"):
+                self.assertEqual(json.load(get(Origin=other))["origin"], other)  # よそからの要求は、そのまま見せる
+            self.assertEqual(get("/go").headers["Location"], f"{outside}/next")
+            self.assertEqual(get(Host="evil.example").read(), b"")  # 違う Host ではアプリに届かない
+
+
+class Flow(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.w = Path(os.path.realpath(tmp.name))
+        self.repo = self.w / "Proj"
+        self.repo.mkdir()
+        env = {"HOME": str(self.w), "XDG_STATE_HOME": str(self.w / "state"), "XDG_CONFIG_HOME": str(self.w / "config"),
+               **{f"GIT_{r}_{k}": "t@example.invalid" for r in ("AUTHOR", "COMMITTER") for k in ("NAME", "EMAIL")}}
+        for p in (mock.patch.dict(os.environ, env), mock.patch.object(preview, "run", self.fake_run),
+                  mock.patch.object(preview, "show", self.fake_show), mock.patch.object(preview, "answers", lambda _: self.healthy),
+                  mock.patch.object(preview, "can_bind", lambda port: port not in self.bound), mock.patch.object(preview.shutil, "which", lambda n: f"/bin/{n}")):
+            p.start()
+            self.addCleanup(p.stop)
+        self.real_run("git", "init", "-q", "-b", "main")
+        self.real_run("git", "commit", "-q", "--allow-empty", "-m", "x")
+        (self.repo / "compose.yaml").touch()
+        self.calls, self.units, self.bound, self.healthy, self.up_code = [], set(), set(), True, 0
+        self.serve = {"9100": "http://127.0.0.1:1234"}  # ほかの用途
+
+    def real_run(self, *cmd):
+        return subprocess.run(cmd, cwd=self.repo, check=True, capture_output=True, text=True).stdout
+
+    def fake_show(self, *cmd, cwd=None):
+        self.calls.append(cmd)
+        return self.up_code
+
+    def fake_run(self, *cmd, cwd=None, check=True, stdin=None):
+        self.calls.append(cmd)
+        if cmd[0] == "git":
+            return self.real_run(*cmd)
+        if cmd[:2] == ("tailscale", "status"):
+            return json.dumps({"Self": {"DNSName": "dev.example.ts.net."}})
+        if cmd[:3] == ("tailscale", "serve", "status"):
+            return json.dumps({"TCP": {p: {"HTTPS": True} for p in self.serve},
+                               "Web": {f"dev.example.ts.net:{p}": {"Handlers": {"/": {"Proxy": t}}} for p, t in self.serve.items()}})
+        if cmd[:2] == ("tailscale", "serve"):
+            port = next(c for c in cmd if c.startswith("--https=")).removeprefix("--https=")
+            if cmd[-1] == "off":
+                del self.serve[port]
+            else:
+                self.serve[port] = cmd[-1]
+        if "config" in cmd:
+            return json.dumps(MODEL)
+        if "ps" in cmd:
+            return "id\n"
+        if cmd[0] == "systemd-run":
+            name = next(c for c in cmd if c.startswith("--unit=")).removeprefix("--unit=")
+            self.units.add(name)
+            if name.endswith("-proxy.service"):
+                self.bound.add(preview.load_all()[-1]["port"])
+        if cmd[:3] == ("systemctl", "--user", "stop"):
+            self.units.discard(cmd[3])
+            self.bound.clear()
+        if cmd[:3] == ("systemctl", "--user", "is-active"):
+            return "active" if cmd[3] in self.units else "inactive"
+        return ""
+
+    def cli(self, *args):
+        with mock.patch("builtins.print") as out:
+            code = preview.main([*args, str(self.repo)] if args[0] in ("up", "down") else list(args))
+        return code, "\n".join(str(c.args[0]) for c in out.call_args_list)
+
+    def files(self):
+        return sorted(p.name for p in (self.w / "state/agent-devkit/preview").iterdir() if p.name != "lock")
+
+    def test_up_and_down(self):
+        self.assertEqual(self.cli("up"), (0, "https://dev.example.ts.net:9101/"))  # ほかが使う 9100 は避ける
+        self.assertEqual(self.serve["9101"], "http://127.0.0.1:9101")
+        p = preview.load_all()[0]
+        self.assertEqual((p["branch"], p["service"], p["project"]), ("main", "web", f"preview-proj-{p['id']}"))
+        for f in self.files():
+            self.assertEqual((self.w / "state/agent-devkit/preview" / f).stat().st_mode & 0o777, 0o600, f)
+        self.assertEqual(self.cli("up")[1], "https://dev.example.ts.net:9101/")  # 作り直しても URL は同じ
+        self.assertEqual(self.cli("down")[0], 0)
+        self.assertEqual((self.serve, self.units), ({"9100": "http://127.0.0.1:1234"}, set()))
+        self.assertFalse(any("--volumes" in c for c in self.calls))  # 頼まれなければデータは消さない
+        self.cli("down", "--volumes")
+        self.assertEqual(self.files(), [])
+        self.assertTrue(any("--volumes" in c for c in self.calls))
+
+    def test_failure_leaves_nothing_open(self):
+        self.up_code = 1
+        self.assertEqual(self.cli("up")[0], 1)
+        self.up_code, self.healthy = 0, False
+        self.assertEqual(self.cli("up", "--timeout", "0")[0], 1)
+        self.assertEqual((list(self.serve), self.units), (["9100"], set()))
+        self.assertTrue(any("down" in c for c in self.calls))
+
+    def test_command(self):
+        (self.w / "config/agent-devkit").mkdir(parents=True)
+        (self.w / "config/agent-devkit/projects.toml").write_text(f'[[project]]\npath="{self.repo}"\npreview_command="npx vite --port $PORT"\n')
+        self.assertEqual(self.cli("up")[0], 0)
+        unit = next(c for c in self.calls if c[0] == "systemd-run" and c[-1] == "npx vite --port $PORT")
+        self.assertIn(f"--setenv=PORT={preview.load_all()[0]['app_port']}", unit)
+        self.assertFalse(any(c[0] == "docker" for c in self.calls))
+
+    def test_gc(self):
+        self.cli("up")
+        self.cli("gc")
+        self.assertIn("9101", self.serve)
+        self.units.clear()  # 再起動した
+        self.cli("gc")
+        self.assertIn("9101", self.serve)  # up の途中かもしれない
+        p = preview.load_all()[0]
+        preview.save({**p, "at": 0})
+        self.cli("gc")
+        self.assertEqual((list(self.serve), len(preview.load_all())), (["9100"], 1))
+        preview.save({**p, "root": str(self.w / "gone")})
+        self.cli("gc")
+        self.assertEqual(self.files(), [])
+        self.assertTrue(any("--volumes" in c for c in self.calls))
+
+    def test_does_not_close_others(self):
+        self.cli("up")
+        self.serve["9101"] = "http://127.0.0.1:5555"  # 手で別のものに使い直した
+        self.cli("down")
+        self.assertIn("9101", self.serve)
+
+
+if __name__ == "__main__":
+    unittest.main()

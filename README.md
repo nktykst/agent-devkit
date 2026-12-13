@@ -59,6 +59,26 @@ sudo tailscale serve --bg --https=8790 http://127.0.0.1:8790
 - **トークンとコスト:** `install.sh` の後に起動したセッションから記録する。金額は API の定価での換算で、定額プランの請求額ではない。記録は dev ホストの `~/.local/state/agent-devkit/dashboard/usage.db` だけに置く。受け口は `127.0.0.1:8791` なので、`tailscale serve` で出さない。
 - **GitHub の情報:** `gh` のログインを使い、画面を開いている間だけ 5 分おきに取る。
 
+## Web アプリのプレビュー
+
+開発中の Web アプリを起動し、tailnet の中の PC とスマホのブラウザで開けるようにする。Claude に「画面を見せて」と頼むか、worktree の中で打つ。
+
+```bash
+agent-devkit-preview up      # 起動して URL を出す
+agent-devkit-preview down    # 止める (--volumes でデータも消す)
+agent-devkit-preview list
+agent-devkit-preview logs
+```
+
+- **準備:** `tailscale serve` を sudo なしで使えるように、1 回だけ `sudo tailscale set --operator=$USER` を実行する。
+- **Docker Compose:** `compose.yaml` があれば使う。worktree ごとに別のコンテナ、ネットワーク、データになるので、同時に開いて見比べられる。普段の `docker compose up` ともぶつからない。画面以外のポート（データベースなど）はホストに出さない。
+- **見せるポート:** 1 つに決められないときは `--service web:8000` を付けるか、`projects.toml` の `[[project]]` に `preview_service = "web:8000"` と書く。
+- **Compose を使わないもの:** `preview_command = "npx vite --host 127.0.0.1 --port $PORT --strictPort"` のように書く。
+- **`localhost` に見せる:** アプリからは `localhost` で開いているように見えるので、`ALLOWED_HOSTS` などを変えなくてよい。画面の中から `http://localhost:別のポート` を直接呼ぶアプリは動かないので、開発サーバーのプロキシを使う。
+- **Cookie:** URL はポートだけが違うので、2 つのプレビューで同じ名前の Cookie を共有する。片方のログインでもう片方が切れるときは、プライベートタブで開く。
+- **つなぎ先:** 本番や共有の環境につながる設定のまま起動しない。プレビューは tailnet の全端末から触れる。
+- **再起動の後:** 止まったままになる。もう一度 `up` すると、同じ URL で開ける。
+
 ## スマホの Discord から話しかける
 
 Claude Code の Channels（research preview）の公式 Discord プラグインを使い、dev ホストの Claude Code に Discord の DM で話しかける。進み具合を聞いたり、次の作業を言葉で頼んだりするためのもので、コマンドは PC から打つ。dev ホストから Discord へ外向きにつなぐだけなので、ポートは開けない。

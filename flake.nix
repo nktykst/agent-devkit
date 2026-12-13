@@ -97,6 +97,21 @@
               touch $out
             '';
 
+        preview =
+          pkgs.runCommand "preview-test"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.git
+                pkgs.caddy
+              ];
+            }
+            ''
+              cp -r ${./preview} preview && cp -r ${./tests} tests
+              python -B -m unittest -v tests/test_preview.py
+              touch $out
+            '';
+
         chat =
           pkgs.runCommand "chat-test"
             {
