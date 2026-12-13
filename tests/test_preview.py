@@ -42,7 +42,7 @@ class Compose(unittest.TestCase):
                 preview.choose_service(model, wanted)
 
     def test_transform(self):
-        got = preview.transform(MODEL, "p1", "web", 8000, 40000)
+        got = preview.transform(MODEL, "p1", "web", 8000, 40000, [])
         self.assertNotIn("ports", got["services"]["db"])
         self.assertEqual([(p["host_ip"], p["published"], p["target"]) for p in got["services"]["web"]["ports"]], [("127.0.0.1", "40000", 8000)])
         for s in got["services"].values():
@@ -55,24 +55,31 @@ class Compose(unittest.TestCase):
 
     def test_images(self):
         web = {"build": {"context": "/r", "tags": ["app:dev"]}, "image": "app"}
-        got = preview.transform({"services": {"web": web, "worker": {"image": "app"}, "db": {"image": "mysql"}}}, "p", "web", 1, 2)["services"]
+        got = preview.transform({"services": {"web": web, "worker": {"image": "app"}, "db": {"image": "mysql"}}}, "p", "web", 1, 2, [])["services"]
         self.assertEqual(got["web"]["build"], {"context": "/r"})
         self.assertNotIn("image", got["web"])
         self.assertEqual((got["worker"]["image"], got["worker"]["pull_policy"]), ("p-web", "never"))  # web が作るもの
         self.assertEqual(got["db"], {"image": "mysql"})
+        for a, b in (("app:latest", "app"), ("app", "app:latest"), ("h:5000/app", "h:5000/app:latest")):
+            got = preview.transform({"services": {"web": {**web, "image": a}, "worker": {"image": b}}}, "p", "web", 1, 2, [])
+            self.assertEqual(got["services"]["worker"]["image"], "p-web")
+        got = preview.transform({"services": {"web": web, "worker": {"image": "app:old"}}}, "p", "web", 1, 2, [])
+        self.assertEqual(got["services"]["worker"], {"image": "app:old"})
 
     def test_restart_profiles_and_replicas(self):
-        got = preview.transform({"services": {"web": {"profiles": ["x"], "scale": 2, "deploy": {"replicas": 2, "restart_policy": {"condition": "any"}}}}}, "p", "web", 1, 2)
+        got = preview.transform({"services": {"web": {"profiles": ["x"], "scale": 2, "deploy": {"replicas": 2, "restart_policy": {"condition": "any"}}}}}, "p", "web", 1, 2, [])
         self.assertEqual({k: v for k, v in got["services"]["web"].items() if k != "ports"}, {"deploy": {}})
 
     def test_database_files_are_separate(self):
         def bind(target, **kw):
             return {"type": "bind", "source": "/r/x", "target": target, **kw}
-        s = {"web": {}, "db": {"volumes": [bind("/var/lib/mysql/"), bind("/src"), bind("/data/db", read_only=True)]}}
-        with mock.patch("builtins.print"):
-            got = preview.transform({"services": s}, "p", "web", 1, 2)
-        self.assertEqual([v["type"] for v in got["services"]["db"]["volumes"]], ["volume", "bind", "bind"])
-        self.assertEqual(got["volumes"], {got["services"]["db"]["volumes"][0]["source"]: {"name": "p_preview-data-db-0"}})
+        s = {"web": {"build": {}, "volumes": [bind("/data")]},
+             "db": {"volumes": [bind("/var/lib/mysql/"), bind("/src"), bind("/data/db", read_only=True), bind("/data")]}}
+        notes = []
+        got = preview.transform({"services": s}, "p", "web", 1, 2, notes)
+        self.assertEqual([v["type"] for v in got["services"]["db"]["volumes"]], ["volume", "bind", "bind", "volume"])
+        self.assertEqual(got["services"]["web"]["volumes"][0]["type"], "bind")  # アプリの素材かもしれない
+        self.assertEqual((got["volumes"][got["services"]["db"]["volumes"][0]["source"]], len(notes)), ({"name": "p_preview-data-db-0"}, 2))
 
     def test_refuses(self):
         for change in ({"volumes": {"d": {"external": True, "name": "shared"}}}, {"networks": {"n": {"external": True}}},
@@ -80,12 +87,12 @@ class Compose(unittest.TestCase):
                        {"services": {"web": {"volumes_from": ["container:x"]}}}, {"services": {"web": {"external_links": ["x"]}}},
                        {"volumes": {"d": {"driver_opts": {"type": "none", "device": "/data"}}}}, {"networks": {"n": {"driver": "macvlan"}}}):
             with self.assertRaises(preview.PreviewError):
-                preview.transform({**MODEL, **change}, "p", "web", 1, 2)
+                preview.transform({**MODEL, **change}, "p", "web", 1, 2, [])
 
 
 class Ports(unittest.TestCase):
     def test_pick(self):
-        free = next(p for p in preview.PORTS if preview.can_bind(p))
+        free = next(p for p in preview.PORTS if preview.can_bind(p) and preview.can_bind(p + preview.APP_OFFSET))
         self.assertEqual(preview.pick_port(None, set()), free)
         self.assertEqual(preview.pick_port(9150, set()), 9150)
         self.assertNotEqual(preview.pick_port(9150, {9150}), 9150)
@@ -164,7 +171,7 @@ class Flow(unittest.TestCase):
         env = {"HOME": str(self.w), "XDG_STATE_HOME": str(self.w / "state"), "XDG_CONFIG_HOME": str(self.w / "config"),
                **{f"GIT_{r}_{k}": "t@example.invalid" for r in ("AUTHOR", "COMMITTER") for k in ("NAME", "EMAIL")}}
         for p in (mock.patch.dict(os.environ, env), mock.patch.object(preview, "run", self.fake_run),
-                  mock.patch.object(preview, "show", self.fake_show), mock.patch.object(preview, "answers", lambda _: self.healthy),
+                  mock.patch.object(preview, "show", self.fake_show), mock.patch.object(preview, "WAIT", 0), mock.patch.object(preview, "answers", lambda _: self.healthy),
                   mock.patch.object(preview, "can_bind", lambda port: port not in self.bound), mock.patch.object(preview.shutil, "which", lambda n: f"/bin/{n}")):
             p.start()
             self.addCleanup(p.stop)
@@ -172,7 +179,7 @@ class Flow(unittest.TestCase):
         self.real_run("git", "commit", "-q", "--allow-empty", "-m", "x")
         (self.repo / "compose.yaml").touch()
         self.calls, self.units, self.bound, self.healthy, self.up_code = [], set(), set(), True, 0
-        self.app, self.tailscale = True, True
+        self.app, self.tailscale, self.docker_down = True, True, False
         for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             self.addCleanup(signal.signal, s, signal.getsignal(s))
         self.serve = {"9100": "http://127.0.0.1:1234"}  # ほかの用途
@@ -180,7 +187,7 @@ class Flow(unittest.TestCase):
     def real_run(self, *cmd):
         return subprocess.run(cmd, cwd=self.repo, check=True, capture_output=True, text=True).stdout
 
-    def fake_show(self, *cmd, cwd=None):
+    def fake_show(self, *cmd, cwd=None, held=None):
         self.calls.append(cmd)
         if callable(self.up_code):
             return self.up_code()
@@ -189,7 +196,10 @@ class Flow(unittest.TestCase):
     def fake_run(self, *cmd, cwd=None, check=True, timeout=0):
         self.calls.append(cmd)
         if cmd[0] == "git":
-            return self.real_run(*cmd)
+            try:
+                return self.real_run(*cmd)
+            except subprocess.CalledProcessError as e:
+                raise preview.PreviewError("git") from e
         if cmd[:2] == ("tailscale", "status"):
             return json.dumps({"Self": {"DNSName": "dev.example.ts.net."}})
         if cmd[0] == "tailscale" and not self.tailscale:
@@ -206,6 +216,8 @@ class Flow(unittest.TestCase):
         if "config" in cmd:
             return json.dumps(MODEL)
         if "ps" in cmd:
+            if self.docker_down:
+                raise preview.PreviewError("docker")
             return "id\n" if self.app else ""
         if cmd[0] == "systemd-run":
             name = next(c for c in cmd if c.startswith("--unit=")).removeprefix("--unit=")
@@ -270,6 +282,45 @@ class Flow(unittest.TestCase):
         self.cli("gc")
         self.assertEqual((list(self.serve), self.units, len(preview.load_all())), (["9100"], set(), 1))
         self.assertFalse(self.downs(False) + self.downs(True))  # ログを見られるよう、コンテナは残す
+
+    def test_gc_when_docker_does_not_answer(self):
+        self.cli("up")
+        self.docker_down = True
+        self.bound.add(19101)  # 動いている
+        self.cli("gc")
+        self.assertIn("9101", self.serve)
+        self.bound.discard(19101)
+        self.cli("gc")
+        self.assertNotIn("9101", self.serve)
+
+    def test_gc_continues_after_a_broken_record(self):
+        self.cli("up")
+        preview.write_private(preview.state_dir() / f"{'0' * 12}.json", json.dumps({"id": "0" * 12, "root": str(self.repo)}))
+        self.app = False
+        self.assertEqual(self.cli("gc")[0], 0)
+        self.assertNotIn("9101", self.serve)
+
+    def test_removed(self):
+        sub = self.repo / "real"
+        sub.mkdir()
+        link = self.w / "link"
+        link.symlink_to(sub)
+        self.real_run("git", "worktree", "add", "-q", "-b", "x", str(link / "wt"))
+        p = {"root": str(sub / "wt"), "main": str(self.repo)}
+        self.assertFalse(preview.removed(p))  # 一覧のパスにシンボリックリンクが入っている
+        self.assertFalse(preview.removed({**p, "main": str(sub)}))  # 元の場所がマウントされていない
+        self.real_run("git", "worktree", "remove", "--force", str(link / "wt"))
+        self.assertTrue(preview.removed(p))
+
+    def test_switching_to_command_keeps_track_of_data(self):
+        self.cli("up")
+        (self.w / "config/agent-devkit").mkdir(parents=True)
+        (self.w / "config/agent-devkit/projects.toml").write_text(f'[[project]]\npath="{self.repo}"\npreview_command="x"\n')
+        self.cli("up")
+        self.cli("down")
+        self.assertEqual(len(preview.load_all()), 1)
+        self.cli("down", "--volumes")
+        self.assertEqual((len(self.downs(True)), self.files()), (1, []))
 
     def test_gc_after_killed_up(self):
         self.cli("up")

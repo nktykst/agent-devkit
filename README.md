@@ -73,8 +73,9 @@ agent-devkit-preview logs
 
 - **準備:** `tailscale serve` を sudo なしで使えるように、1 回だけ `sudo tailscale set --operator=$USER` を実行する。
 - **Docker Compose:** `compose.yaml` があれば使う。worktree ごとに別のコンテナ、ネットワーク、データになるので、同時に開いて見比べられる。普段の `docker compose up` ともぶつからない。画面以外のポート（データベースなど）はホストに出さない。
-- **分かれないもの:** ホストのディレクトリを直接使う指定（bind mount）は、元の場所のまま。ソースの編集がすぐ反映される代わりに、アプリがそこへ書いたファイルは普段の起動と共有する。データベースの既知の置き場所だけは、プレビュー専用の空のデータに替える。
+- **分かれないもの:** ホストのディレクトリを直接使う指定（bind mount）は、元の場所のまま。ソースの編集がすぐ反映される代わりに、アプリがそこへ書いたファイルは普段の起動と共有する。データベースの既知の置き場所（`/var/lib/mysql` など。イメージをそのまま使うサービスでは `/data` も）だけは、プレビュー専用の空のデータに替え、起動のときに知らせる。
 - **起動しない構成:** `external` のネットワークとボリューム、外のコンテナへの参照、場所を固定したボリューム、`network_mode: host`、`macvlan`。ほかの環境に触るか、ポートを閉じられないため。`subnet` を固定したネットワークは、普段の起動と同時には使えない。
+- **データが消えるとき:** worktree を消すか `git worktree move` で移すと、プレビューのデータも自動で消える。
 - **見せるポート:** 1 つに決められないときは `--service web:8000` を付けるか、`projects.toml` の `[[project]]` に `preview_service = "web:8000"` と書く。
 - **Compose を使わないもの:** `preview_command = "npx vite --host 127.0.0.1 --port $PORT --strictPort"` のように書く。
 - **`localhost` に見せる:** アプリからは `localhost` で開いているように見えるので、`ALLOWED_HOSTS` などを変えなくてよい。画面の中から `http://localhost:別のポート` を直接呼ぶアプリは動かないので、開発サーバーのプロキシを使う。
