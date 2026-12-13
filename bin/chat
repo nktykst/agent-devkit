@@ -3,9 +3,17 @@
 # 専用の tmux サーバーで動かし、systemd のユーザーサービスから起動する。
 # 使い方:
 #   agent-devkit-chat setup    最初の 1 回。プラグインを入れ、トークンを保存し、サービスを起動する
-#   agent-devkit-chat attach   中に入る (入れ子の tmux から抜けるときは Ctrl-b Ctrl-b d)
+#   agent-devkit-chat add <パス> [名前]   プロジェクトを一覧に足す (足したら sync)
+#   agent-devkit-chat sync     一覧のプロジェクトごとに Discord のチャンネルを作り、Claude を動かす
+#   agent-devkit-chat attach [名前]   中に入る (入れ子の tmux から抜けるときは Ctrl-b Ctrl-b d)
 #   agent-devkit-chat status
-#   start / stop / run は systemd と tmux から使う内部用
+#   start / stop / run / run-project は systemd と tmux から使う内部用
+#
+# セッションは 2 種類ある。
+#   全体の窓口: ボットへの DM を受ける。専用の作業ディレクトリで動く
+#   プロジェクト: Discord のチャンネル 1 つを受ける。プロジェクトのディレクトリで動く
+# どれも同じボットで接続するので、Discord のイベントは全部のセッションに届く。どれを受けるかは、
+# セッションごとに分けたプラグインの状態 (DISCORD_STATE_DIR の access.json) で決まる。
 
 SOCK=agent-devkit-chat
 SESSION=chat
@@ -17,6 +25,12 @@ DIR=$STATE/workspace
 ADD_DIRS=${AGENT_DEVKIT_CHAT_ADD_DIRS:-$HOME/src}
 TOKEN_DIR=$HOME/.claude/channels/discord
 TOKEN_FILE=$TOKEN_DIR/.env
+# 対象のプロジェクトの一覧 (設計書 §6.4)。個人の値なので repo には入れない
+PROJECTS_TOML=${XDG_CONFIG_HOME:-$HOME/.config}/agent-devkit/projects.toml
+# プロジェクト名 → チャンネルの ID
+CHANNELS=$STATE/channels.json
+CATEGORY=projects
+API=https://discord.com/api/v10
 # home-manager のラッパーが渡す
 CONF=${AGENT_DEVKIT_CHAT_TMUX_CONF:?}
 
@@ -39,6 +53,172 @@ has_history() {
     [[ -e $f ]] && return 0
   done
   return 1
+}
+
+# その ID の会話の記録があるか。ID は重ならないので、ディレクトリ名の規則には頼らない
+has_transcript() {
+  local f
+  for f in "$HOME/.claude/projects"/*/"$1.jsonl"; do
+    [[ -e $f ]] && return 0
+  done
+  return 1
+}
+
+# 一覧のうち discord = true のもの。1 行に 1 つ、"名前<TAB>パス"
+projects() {
+  [[ -s $PROJECTS_TOML ]] || return 0
+  yq -p toml -o json "$PROJECTS_TOML" |
+    jq -r --arg home "$HOME" '.project // [] | .[] | select(.discord == true)
+      | [.name, (.path | sub("^~(?=/|$)"; $home))] | @tsv'
+}
+
+# 名前はチャンネル名、tmux、ディレクトリ名に使うので、使える文字を絞る。hub は全体の窓口の名前
+valid_name() { [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,62}$ && $1 != hub ]]; }
+
+# プロジェクト名 (全体の窓口は hub) のウィンドウの ID
+window_of() { tm list-windows -t "$SESSION" -F $'#{window_id}\t#{@project}' | awk -F'\t' -v n="$1" '$2 == n {print $1}'; }
+
+channel_of() { jq -r --arg n "$1" '.[$n] // empty' "$CHANNELS" 2>/dev/null; }
+
+# discord <メソッド> <パス> [JSON]: 成功したら本文を出す。トークンは引数に出さない (ps で見えるため)
+discord() {
+  local method=$1 path=$2 body=${3:-} token out code
+  token=$(sed -n 's/^DISCORD_BOT_TOKEN=//p' "$TOKEN_FILE")
+  local args=(-sS -m 20 -X "$method" -w '\n%{http_code}')
+  [[ -n $body ]] && args+=(-H 'Content-Type: application/json' --data "$body")
+  out=$(curl "${args[@]}" --config <(printf 'header = "Authorization: Bot %s"\n' "$token") "$API$path") || return 1
+  code=${out##*$'\n'}
+  out=${out%$'\n'*}
+  if [[ $code != 2* ]]; then
+    echo "Discord の API が失敗しました: $method $path ($code) $(jq -r '.message // empty' <<<"$out" 2>/dev/null)" >&2
+    [[ $code == 403 ]] && return 43
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+# チャンネルを作る。権限が足りないときは、招待し直すための URL を出す
+create_channel() {
+  local guild=$1 body=$2 rc=0 app
+  discord POST "/guilds/$guild/channels" "$body" || rc=$?
+  if ((rc == 43)); then
+    app=$(discord GET /oauth2/applications/@me | jq -r .id)
+    # 274878008400 = 元の権限 (README) + チャンネルの管理
+    cat >&2 <<EOF
+ボットに「チャンネルの管理」の権限がありません。次の URL を開き、同じサーバーを選んで認証し直してから、もう一度 sync してください
+  https://discord.com/oauth2/authorize?client_id=$app&scope=bot&permissions=274878008400
+EOF
+  fi
+  return "$rc"
+}
+
+# 話しかけてよい人 (DM でペアリングした人) の JSON の配列。居なければ失敗する。
+# 空のまま書くと、プラグインはチャンネルにいる全員を受け付けるので、呼ぶ側は失敗したら止める
+owners() {
+  jq -ce '.allowFrom // [] | select(length > 0)' "$TOKEN_DIR/access.json" 2>/dev/null
+}
+
+# プロジェクトのボットの状態を書く。受けるのは、そのチャンネルの、ペアリングした本人のメッセージだけ
+write_access() {
+  local name=$1 channel=$2 owners=$3 dir=$STATE/projects/$1/discord tmp
+  mkdir -p "$dir"
+  chmod 700 "$STATE/projects/$name" "$dir"
+  tmp=$(mktemp "$dir/access.json.XXXXXX")
+  # allowFrom (DM) は空にする。空でないと、DM が全部のプロジェクトのセッションにも届く
+  jq -n --arg c "$channel" --argjson o "$owners" \
+    '{dmPolicy: "allowlist", allowFrom: [], groups: {($c): {requireMention: false, allowFrom: $o}}, pending: {}}' >"$tmp"
+  mv -f "$tmp" "$dir/access.json"
+}
+
+# 渡した一覧 (projects の出力) のウィンドウを作り、外れたものは閉じる (tmux のサーバーが動いているときに呼ぶ)
+ensure_windows() {
+  local list=$1 name path id want=" hub " n=0 self who
+  self=$(readlink -f "$0")
+  if [[ -n $list ]] && ! who=$(owners); then
+    log "話しかけてよい人が登録されていないので、プロジェクトの Claude を止めます"
+    list=""
+  fi
+  while IFS=$'\t' read -r name path; do
+    [[ -n $name ]] || continue
+    valid_name "$name" || { log "プロジェクトの名前が使えません: $name"; continue; }
+    [[ -n $(channel_of "$name") ]] || { log "$name: チャンネルがまだありません (agent-devkit-chat sync)"; continue; }
+    [[ -d $path ]] || { log "$name: ディレクトリがありません: $path"; continue; }
+    # 起動のたびに今の登録から書き直す (外した人を、前の写しのまま受け付けない)
+    write_access "$name" "$(channel_of "$name")" "$who"
+    want+=" $name "
+    if [[ -z $(window_of "$name") ]]; then
+      # 同じボットで一度に接続すると Discord に断られるので、間を空ける
+      n=$((n + 1))
+      id=$(tm new-window -d -P -F '#{window_id}' -t "$SESSION:" -n "$name" -c "$path" "$self" run-project "$name" "$path" $((n * 7))) &&
+        [[ -n $id ]] || { log "$name: ウィンドウを作れませんでした"; continue; }
+      tm set-option -w -t "$id" @project "$name"
+    fi
+  done <<<"$list"
+  while IFS=$'\t' read -r id name; do
+    if [[ -n $name && $want != *" $name "* ]]; then
+      tm kill-window -t "$id"
+      rm -f "$STATE/projects/$name/discord/.env" # 使わなくなったトークンの複製を残さない
+      echo "止めました: $name"
+    fi
+  done < <(tm list-windows -t "$SESSION" -F $'#{window_id}\t#{@project}')
+}
+
+# --settings で有効にするには、プラグインが user scope に入っている必要がある。入れると普段のセッションでも
+# 有効になるので、すぐ無効にする (--settings のほうが強いので、無効のままでもプロジェクトのセッションでは動く)
+register_plugin() {
+  if ! jq -e --arg p "$PLUGIN" '.plugins[$p] // [] | any(.scope == "user")' "$HOME/.claude/plugins/installed_plugins.json" >/dev/null 2>&1; then
+    claude plugin install "$PLUGIN" --scope user </dev/null
+  fi
+  # 入れた直後に中断しても次の sync で直るよう、毎回確かめる
+  if jq -e --arg p "$PLUGIN" '.enabledPlugins[$p] == true' "$HOME/.claude/settings.json" >/dev/null 2>&1; then
+    claude plugin disable "$PLUGIN" --scope user </dev/null
+  fi
+}
+
+# serve <引数を作る関数> [秒]: claude を動かし続ける。関数は、起動のたびに args を作り直す。
+# 秒は、ほかのセッションと接続が重ならないよう、最初にずらす時間 (ネットワークを待った後に数える)
+serve() {
+  local make_args=$1 delay=${2:-0} fails=0 started rc wait_s
+  while :; do
+    # 電源を入れた直後はネットワークがまだ無いことがある。
+    # プラグインは起動時に Discord に接続できないと終了し、claude だけが残るので、先に待つ
+    until getent hosts discord.com >/dev/null; do sleep 5; done
+    sleep "$delay"
+    delay=0
+    args=(--channels "plugin:$PLUGIN")
+    "$make_args"
+    started=$(date +%s)
+    claude "${args[@]}"
+    rc=$?
+    if (($(date +%s) - started < 300)); then
+      fails=$((fails + 1))
+    else
+      fails=0
+    fi
+    # すぐ終わるのが続くときは待ち時間を延ばす (Discord への接続の回数を抑える。最大 30 分)
+    wait_s=$((10 * (1 << (fails < 8 ? fails : 8))))
+    ((wait_s > 1800)) && wait_s=1800
+    log "claude が終了しました ($PWD、exit $rc、連続 $fails 回)。$wait_s 秒後に起動し直します (止めるには systemctl --user stop agent-devkit-chat)"
+    sleep "$wait_s"
+  done
+}
+
+hub_args() {
+  if has_history; then args+=(--continue); fi
+}
+
+project_args() {
+  local file=$STATE/projects/$NAME/session id
+  [[ -s $file ]] || cat /proc/sys/kernel/random/uuid >"$file"
+  id=$(<"$file")
+  # プラグインはこの起動だけで有効にする (プロジェクトの中に設定を置くと、普段のセッションでもボットが動く)
+  args+=(--settings "{\"enabledPlugins\":{\"$PLUGIN\":true}}")
+  args+=(--append-system-prompt "このセッションは Discord のチャンネル「$NAME」から使われている。相手はスマホで読んでいるので、返事は短くまとめる。進み具合を聞かれたら、git と gh (Issue、PR、CI) で今の状態を確かめてから答える。同じディレクトリで別のセッションが作業していることがあるので、ファイルを変える作業は git worktree を作ってその中で行う。")
+  # 許可の確認は Discord に出せないので、Discord とのやりとりの道具は先に許可しておく
+  local t=mcp__plugin_discord_discord__
+  args+=(--allowedTools "${t}reply,${t}react,${t}edit_message,${t}fetch_messages,${t}download_attachment")
+  # 手で開いたセッションと混ざらないよう、--continue (そのディレクトリの最後の会話) ではなく専用の ID で続ける
+  if has_transcript "$id"; then args+=(--resume "$id"); else args+=(--session-id "$id"); fi
 }
 
 case "${1:-status}" in
@@ -68,7 +248,101 @@ case "${1:-status}" in
     [[ -s $TOKEN_FILE ]] || { echo "トークンが未設定です (agent-devkit-chat setup)" >&2; exit 1; }
     mkdir -p "$DIR"
     running && exit 0
-    tm new-session -d -s "$SESSION" -c "$DIR" "$(readlink -f "$0")" run
+    self=$(readlink -f "$0")
+    id=$(tm new-session -d -P -F '#{window_id}' -s "$SESSION" -n hub -c "$DIR" "$self" run)
+    tm set-option -w -t "$id" @project hub
+    # 全体の窓口だけが終わったとき (Ctrl-b x など) は、サーバーごと終えて systemd に起動し直させる
+    tm set-hook -g window-unlinked "run-shell -b '$self heal'"
+    # プロジェクトの一覧が壊れていても、全体の窓口は動かす
+    if list=$(projects); then
+      ensure_windows "$list" || log "プロジェクトのウィンドウを作れませんでした"
+    else
+      log "プロジェクトの一覧を読めません: $PROJECTS_TOML"
+    fi
+    ;;
+  heal)
+    if running && [[ -z $(window_of hub) ]]; then
+      log "全体の窓口が終わったので、起動し直します"
+      tm kill-server
+    fi
+    ;;
+  add)
+    path=$(realpath -e -- "${2:?パスを指定してください}")
+    name=${3:-$(basename "$path" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/-/g')}
+    valid_name "$name" || { echo "名前に使えるのは英小文字、数字、-、_ です: $name" >&2; exit 1; }
+    [[ $path != *[\"\\]* ]] || { echo "パスに \" と \\ は使えません" >&2; exit 1; }
+    if [[ -s $PROJECTS_TOML ]] && yq -p toml -o json "$PROJECTS_TOML" | jq -e --arg n "$name" '.project // [] | any(.name == $n)' >/dev/null; then
+      echo "$name は既に一覧にあります。対象かどうかは $PROJECTS_TOML の discord で決まります"
+      exit 0
+    fi
+    mkdir -p "${PROJECTS_TOML%/*}"
+    printf '\n[[project]]\nname = "%s"\npath = "%s"\ndiscord = true\n' "$name" "$path" >>"$PROJECTS_TOML"
+    echo "$name を足しました ($PROJECTS_TOML)。agent-devkit-chat sync で反映します"
+    ;;
+  sync)
+    [[ -s $TOKEN_FILE ]] || { echo "トークンが未設定です (agent-devkit-chat setup)" >&2; exit 1; }
+    list=$(projects)
+    if [[ -z $list ]]; then
+      if running; then ensure_windows ""; fi
+      echo "対象のプロジェクトはありません (足すには agent-devkit-chat add <パス>)"
+      exit 0
+    fi
+    if ! owners >/dev/null; then
+      if running; then ensure_windows ""; fi # 登録を外された人を、受け付け続けない
+      echo "話しかけてよい人が登録されていません。先に DM でペアリングしてください (README)" >&2
+      exit 1
+    fi
+
+    guild=$(yq -p toml -o json "$PROJECTS_TOML" | jq -r '.discord_guild // empty')
+    if [[ -z $guild ]]; then
+      guilds=$(discord GET /users/@me/guilds)
+      if [[ $(jq length <<<"$guilds") != 1 ]]; then
+        echo "ボットの入っているサーバーが 1 つではありません。$PROJECTS_TOML の先頭に discord_guild = \"<ID>\" を書いてください" >&2
+        jq -r '.[] | "  \(.id)  \(.name)"' <<<"$guilds" >&2
+        exit 1
+      fi
+      guild=$(jq -r '.[0].id' <<<"$guilds")
+    fi
+    remote=$(discord GET "/guilds/$guild/channels")
+    category=$(jq -r --arg n "$CATEGORY" 'map(select(.type == 4 and .name == $n)) | .[0].id // empty' <<<"$remote")
+    if [[ -z $category ]]; then
+      category=$(create_channel "$guild" "$(jq -n --arg n "$CATEGORY" '{name: $n, type: 4}')" | jq -r .id)
+    fi
+
+    mkdir -p "$STATE"
+    [[ -s $CHANNELS ]] || echo '{}' >"$CHANNELS"
+    while IFS=$'\t' read -r name path; do
+      valid_name "$name" || { echo "飛ばします。名前が使えません: $name" >&2; continue; }
+      # 前に作ったチャンネルを ID で探し (名前を変えても追える)、無ければ同じカテゴリの同じ名前を使う
+      id=$(jq -r --arg i "$(channel_of "$name")" --arg n "$name" --arg p "$category" '
+        (map(select(.type == 0 and .id == $i)) + map(select(.type == 0 and .name == $n and .parent_id == $p)))
+        | .[0].id // empty' <<<"$remote")
+      if [[ -z $id ]]; then
+        id=$(create_channel "$guild" "$(jq -n --arg n "$name" --arg p "$category" '{name: $n, type: 0, parent_id: $p}')" </dev/null | jq -r .id)
+        echo "チャンネルを作りました: #$name"
+      fi
+      tmp=$(mktemp "$CHANNELS.XXXXXX")
+      jq --arg n "$name" --arg i "$id" '.[$n] = $i' "$CHANNELS" >"$tmp" && mv -f "$tmp" "$CHANNELS"
+    done <<<"$list"
+
+    register_plugin
+
+    if running; then
+      ensure_windows "$list"
+      echo "反映しました。初めてのプロジェクトは、ディレクトリの信頼の確認で止まります (agent-devkit-chat attach <名前> で承認)"
+    else
+      echo "チャンネルを用意しました。systemctl --user start agent-devkit-chat で動きます"
+    fi
+    ;;
+  run-project)
+    set +e
+    trap 'true' INT
+    NAME=$2
+    cd "$3" || exit 1
+    export DISCORD_STATE_DIR=$STATE/projects/$NAME/discord
+    # シンボリックリンクにすると、プラグインの「自分の状態は送らない」検査を実体のパスですり抜けるので、複製する
+    install -m 600 "$TOKEN_FILE" "$DISCORD_STATE_DIR/.env" || exit 1
+    serve project_args "${4:-0}"
     ;;
   run)
     set +e
@@ -88,40 +362,33 @@ case "${1:-status}" in
     else
       rm -f "$tmp"
     fi
-    fails=0
-    while :; do
-      # 電源を入れた直後はネットワークがまだ無いことがある。
-      # プラグインは起動時に Discord に接続できないと終了し、claude だけが残るので、先に待つ
-      until getent hosts discord.com >/dev/null; do sleep 5; done
-      cont=()
-      has_history && cont=(--continue)
-      started=$(date +%s)
-      claude --channels "plugin:$PLUGIN" "${cont[@]}"
-      rc=$?
-      if (($(date +%s) - started < 300)); then
-        fails=$((fails + 1))
-      else
-        fails=0
-      fi
-      # すぐ終わるのが続くときは待ち時間を延ばす (Discord への接続の回数を抑える。最大 30 分)
-      wait_s=$((10 * (1 << (fails < 8 ? fails : 8))))
-      ((wait_s > 1800)) && wait_s=1800
-      log "claude が終了しました (exit $rc, 連続 $fails 回)。$wait_s 秒後に起動し直します (止めるには systemctl --user stop agent-devkit-chat)"
-      sleep "$wait_s"
-    done
+    serve hub_args
     ;;
   stop)
     tm kill-server 2>/dev/null || true
     ;;
   attach)
     running || { echo "動いていません (systemctl --user start agent-devkit-chat)" >&2; exit 1; }
+    id=$(window_of "${2:-hub}")
+    if [[ -n $id ]]; then
+      tm select-window -t "$id"
+    elif [[ -n ${2:-} ]]; then
+      echo "$2 は動いていません" >&2
+      exit 1
+    fi
     exec tmux -u -L "$SOCK" attach -t "$SESSION"
     ;;
   status)
-    if running; then echo "running ($DIR)"; else echo "stopped"; exit 3; fi
+    if running; then
+      echo "running ($DIR)"
+      tm list-windows -t "$SESSION" -F '#{@project} #{pane_current_path}' | sed -n 's/^\([^ ]\{1,\}\) /  #\1  /p'
+    else
+      echo "stopped"
+      exit 3
+    fi
     ;;
   *)
-    echo "使い方: agent-devkit-chat setup | attach | status" >&2
+    echo "使い方: agent-devkit-chat setup | add <パス> [名前] | sync | attach [名前] | status" >&2
     exit 2
     ;;
 esac

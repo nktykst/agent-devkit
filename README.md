@@ -64,6 +64,24 @@ Claude Code の Channels（research preview）の公式 Discord プラグイン�
    - `agent-devkit-chat attach` で中に入り、`/discord:access pair <コード>` を実行する。
    - 続けて `/discord:access policy allowlist` を実行し、自分以外からのメッセージを受け付けないようにする。
 
+### プロジェクトごとのチャンネル
+
+DM は全体の窓口になる。これとは別に、プロジェクトごとのチャンネルを作り、そのプロジェクトのディレクトリで動く Claude と話せる。会話の文脈は、プロジェクトの間で混ざらない。
+
+1. **プロジェクトを足す:** `agent-devkit-chat add ~/src/<プロジェクト>`。一覧は `~/.config/agent-devkit/projects.toml` にあり、`discord = true` のものが対象になる。
+2. **チャンネルを作る:** `agent-devkit-chat sync`。
+   - Discord の `projects` カテゴリの下にチャンネルを作り、プロジェクトごとに Claude を起動する。
+   - ボットに「チャンネルの管理」の権限が要る。無ければ、招待し直すための URL が出る。
+3. **最初の 1 回だけ:** `agent-devkit-chat attach <プロジェクト>` で中に入り、ディレクトリの信頼を承認する。
+4. チャンネルで、ふつうに話しかける（メンションは要らない）。
+
+- **外す:** 一覧の `discord` を `false` にして `sync` する。Claude は止まり、チャンネルは残る。
+- **会話をやり直す:** `~/.local/state/agent-devkit/chat/projects/<名前>/session` を消し、サービスを起動し直す。`/clear` でもその場では消えるが、起動し直すと前の会話に戻る。
+- **話しかけてよい人を変えたとき:** `/discord:access` で変えたあと、`sync` する。しないと、次にサービスを起動し直すまで、プロジェクトのチャンネルは前の登録のまま受け付ける。
+- **許可の確認:** プロジェクトの Claude が許可を求めたときは、Discord には出ない（公式プラグインの許可のボタンは DM にしか送られず、DM は全体の窓口だけが受けるため）。返事が来ないときは `agent-devkit-chat attach <プロジェクト>` で確かめる。
+- **全体の窓口の許可のボタン:** プロジェクトの Claude も同じボットで接続しているので、DM のボタンを押すと「Not authorized.」と出て、「See more」の詳細が見られないことがある。Allow / Deny は全体の窓口に届く。詳細が見られないときは、`agent-devkit-chat attach` で内容を見てから答える。
+- **チャンネルを見られる人:** サーバーに他の人がいれば、その人もチャンネルの会話を読める（話しかけても受け付けない）。自分だけのサーバーで使う。
+
 **動き**
 - **起動と再起動:** systemd のユーザーサービス `agent-devkit-chat` が、専用の tmux サーバーの中で `claude --channels plugin:discord@claude-plugins-official` を動かす。claude が終わったら起動し直す。5 分もたずに終わるのが続くときは、待ち時間を最大 30 分まで延ばす（journal に `agent-devkit-chat` として出る）。
 - **会話の続き:** 前の会話があれば `--continue` で続ける。
@@ -73,10 +91,11 @@ Claude Code の Channels（research preview）の公式 Discord プラグイン�
   - Claude が確認なしで読み書きできるのは、作業ディレクトリと `AGENT_DEVKIT_CHAT_ADD_DIRS`（既定は `~/src`、空白区切り）。起動のたびに、作業ディレクトリの `.claude/settings.local.json` の `permissions.additionalDirectories` に書く（`--add-dir` だと、起動のたびに確認が出て止まるため）。
   - これは境界ではない。Bash などを Discord のボタンで許可すれば、その外（`~/work` や `~/.secrets`）にも届く。外のパスに触れる許可は、内容を見てから押す。
   - 範囲を変えるときは、`systemctl --user edit agent-devkit-chat` で `[Service]` に `Environment=AGENT_DEVKIT_CHAT_ADD_DIRS=...` を足す。シェルで export しても、サービスには届かない。
-- **home-manager switch:** 動いている会話を切らない。新しい版は次に起動したときから使う。
+- **home-manager switch:** 動いている会話を切らない。新しい版は次に起動したときから使う（すぐ使うなら `systemctl --user restart agent-devkit-chat`）。
 - **止める:** `systemctl --user stop agent-devkit-chat`、無効にするなら `disable`。
 
 **注意**
 - **許可を出せる人:** Bash やファイルの編集の許可は、Discord のボタンで返せる。allowlist に入れた人は誰でも許可を出せるので、自分以外を入れない。
+- **ファイルの添付:** プロジェクトの Claude は、チャンネルへの返事とファイルの添付を確認なしで行う。届くのは自分のチャンネルだけだが、鍵などの中身を送らせないよう、秘密を扱う作業は頼まない。
 - **ボットのトークン:** トークンが漏れると、ボットになりすまされる。漏れたら Developer Portal で Reset Token を押し、`.env` を消して `agent-devkit-chat setup` をやり直す。
 - **会話の扱い:** 会話と Claude の返事（コードの断片を含む）は Discord を通る。仕事の機密は触れられる範囲に入れない。
