@@ -46,6 +46,7 @@ fake getent <<<'exit 0'
 fake sleep <<'EOF'
 [[ $1 == 300 ]] && exec tail -f /dev/null
 echo "$1" >>"$HOME/sleeps"
+if [[ -e $HOME/on-sleep ]]; then . "$HOME/on-sleep"; fi # ウィンドウを作ってから claude を起動するまでの間に起きること
 exit 0
 EOF
 # 偽の API: チャンネルの一覧を $HOME/remote.json に持つ
@@ -270,7 +271,17 @@ eq "閉じたウィンドウは開き直す" hub,my-app,my-app-feat-login "$(win
 g -C "$HOME/src/login2" switch -q -c renamed
 cp "$M/.git/config" "$W/config"
 echo '[broken' >"$M/.git/config"
-eq "git の失敗で止めない" "1 hub,my-app,my-app-feat-login" "$(rc "$CHAT" watch) $(wins)"
+eq "git の失敗で止めない" "0 hub,my-app,my-app-feat-login" "$(rc "$CHAT" watch) $(wins)"
+sed -i 's/^discord_max = 2/discord_max = 9/' "$TOML"
+repo "$HOME/src/later"
+"$CHAT" watch >/dev/null 2>&1
+eq "壊れたリポジトリがあっても、ほかは増減を反映する" aaa,hub,later,my-app,my-app-feat-login "$(wins)"
+"$CHAT" stop
+start 2>/dev/null
+eq "起動し直しても、どれも動く" aaa,hub,later,my-app,my-app-feat-login "$(wins)"
+rm -rf "$HOME/src/later"
+sed -i 's/^discord_max = 9/discord_max = 2/' "$TOML"
+"$CHAT" watch >/dev/null 2>&1
 cp "$W/config" "$M/.git/config"
 "$CHAT" watch >/dev/null
 eq "直れば、前の名前のまま続く" hub,my-app,my-app-feat-login "$(wins)"
@@ -323,12 +334,54 @@ g -C "$M" worktree remove --force "$HOME/src/pr-1"
 "$CHAT" watch >/dev/null
 : >"$HOME/messages"
 
+# 確かめてから起動するまでの間に変わったとき
+closed() { local _; for _ in $(seq 50); do wins | grep -q "$1" || return 0; command sleep 0.1; done; }
+launched() { calls "map(select(.cwd | endswith(\"/$1\"))) | length"; }
+late() { # late <名前> <間に起きること>: worktree を作り、起動の直前に割り込む
+  g -C "$M" worktree add -q -b "$1" "$HOME/src/$1"
+  printf '[[ $PWD == */%s ]] || exit 0\nrm "$HOME/on-sleep"\ngit -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m theirs\n%s\n' "$1" "$2" >"$HOME/on-sleep"
+  "$CHAT" watch >/dev/null
+  closed "my-app-$1"
+}
+late late1 ''
+eq "起動の直前にもう一度確かめる" "0 no" "$(launched late1) $([[ -e $HOME/on-sleep ]] && echo yes || echo no)"
+"$CHAT" watch >/dev/null
+eq "止めたことは、次の watch が知らせる" 1 "$(grep -c 'allow my-app-late1' "$HOME/messages")"
+late late2 "echo broken >'$ST/auto.json'"
+eq "auto.json が読めなければ、確かめる側にする" "0 no" "$(launched late2) $([[ -e $HOME/on-sleep ]] && echo yes || echo no)"
+"$CHAT" watch >/dev/null 2>&1
+eq "auto.json は作り直す" 1 "$(jq --arg p "$HOME/src/late2" 'has($p)' "$ST/auto.json" | grep -c true)"
+g -C "$M" worktree add -q -b late3 "$HOME/src/late3"
+"$CHAT" watch >/dev/null
+for _ in $(seq 50); do [[ $(launched late3) == 1 ]] && break; command sleep 0.1; done
+eq "変わらなければ起動する" 1 "$(launched late3)"
+cp "$M/.git/config" "$W/config"
+g -C "$M" worktree add -q -b late4 "$HOME/src/late4"
+: >"$HOME/messages"
+touch "$HOME/deny" # チャンネルを作る前に止めて、見つけただけの状態にする
+"$CHAT" watch >/dev/null 2>&1 || true
+rm "$HOME/deny"
+echo '[broken' >"$M/.git/config"
+"$CHAT" sync >/dev/null 2>&1
+"$CHAT" watch >/dev/null 2>&1
+eq "git が失敗して確かめられなければ、動かさず、allow も勧めない" "0 0" "$(wins | grep -c late4) $(grep -c 'allow' "$HOME/messages")"
+cp "$W/config" "$M/.git/config"
+"$CHAT" watch >/dev/null
+eq "直れば動く" 1 "$(wins | grep -c late4)"
+for n in 1 2 3 4; do g -C "$M" worktree remove --force "$HOME/src/late$n"; done
+"$CHAT" watch >/dev/null
+: >"$HOME/messages"
+
 # bare の .git
 repo "$W/seed"
 mkdir "$HOME/src/bb" && g clone -q --bare "$W/seed" "$HOME/src/bb/.git"
 g -C "$HOME/src/bb" worktree add -q "$HOME/src/bb/main" main
 "$CHAT" watch >/dev/null
 eq "bare なら worktree だけを対象にする" bb-main "$(wins | tr , '\n' | grep '^bb')"
+cp "$HOME/src/bb/.git/config" "$W/config"
+echo '[broken' >"$HOME/src/bb/.git/config"
+eq "bare でも、git の失敗で止めない" "0 bb-main" "$(rc "$CHAT" watch) $(wins | tr , '\n' | grep '^bb')"
+cp "$W/config" "$HOME/src/bb/.git/config"
 rm -rf "$HOME/src/bb"
 "$CHAT" watch >/dev/null
 
@@ -380,6 +433,12 @@ eq "登録の形が壊れていれば止める" "0 hub" "$(rc "$CHAT" watch) $(w
 echo '{"dmPolicy":"allowlist","allowFrom":["42"]}' >"$HUB/access.json"
 sed -i '/^discord_auto/d; /^discord_max/d; /"secret"/,$d' "$TOML"
 sed -i '$d' "$TOML" # 最後に残る [[project]]
+
+# 一覧の書き間違い
+cp "$TOML" "$W/toml"
+printf '\n[[project]]\nname = ""\npath = "~/src/beta"\ndiscord = true\n' >>"$TOML"
+eq "名前が空なら、場所の分かるエラーにする" "yes 1" "$([[ $(rc "$CHAT" sync) != 0 ]] && echo yes) $(grep -c 'name と path を確かめて.*src/beta' "$W/out")"
+cp "$W/toml" "$TOML"
 
 # 全体の窓口だけが終わったとき
 sed -i 's/discord = false/discord = true/' "$TOML"

@@ -32,7 +32,8 @@ PROJECTS_TOML=${XDG_CONFIG_HOME:-$HOME/.config}/agent-devkit/projects.toml
 CHANNELS=$STATE/channels.json
 CATEGORY=projects
 ARCHIVE=archive
-# 自動で見つけたもの: パス → 名前。ブランチを切り替えても、決めた名前 (チャンネル) を変えない
+# 自動で見つけたもの: パス → 名前。ブランチを切り替えても、決めた名前 (チャンネル) を変えない。
+# git が失敗するリポジトリは、ここの前回の項目で続ける
 AUTO=$STATE/auto.json
 # 最後に反映した内容。変わらない間は、watch が Discord の API を呼ばない
 SYNCED=$STATE/synced
@@ -83,7 +84,7 @@ config() {
 # 一覧に書いたもの。1 行に 1 つ、"対象か<TAB>名前<TAB>パス"
 listed() {
   jq -r --arg home "$HOME" '.project // [] | .[]
-    | if ([.name, .path] | all(type == "string" and (test("[[:cntrl:]]") | not))) then .
+    | if ([.name, .path] | all(type == "string" and . != "" and (test("[[:cntrl:]]") | not))) then .
       else error("[[project]] の name と path を確かめてください: \(tojson)") end
     | [(.discord == true), .name, (.path | sub("^~(?=/|$)"; $home))] | map(tostring) | join("\t")' <<<"$1"
 }
@@ -106,6 +107,15 @@ projects() {
 }
 
 slug() { tr '[:upper:]' '[:lower:]' <<<"$1" | sed -E 's/[^a-z0-9_]+/-/g; s/^[-_]+//; s/^(.{0,50}).*/\1/; s/-+$//'; }
+
+# worktree の元のリポジトリの .git の場所。git が失敗するときにも使うので、git を使わずに調べる
+git_dir_of() {
+  local line
+  [[ -f $1/.git ]] && IFS= read -r line <"$1/.git" && [[ $line == "gitdir: "*/worktrees/* ]] || return 1
+  line=${line#gitdir: }
+  [[ $line == /* ]] || line=$1/$line
+  realpath -m -- "${line%/worktrees/*}"
+}
 
 # discord_auto のディレクトリの直下にある git リポジトリと、その worktree。一覧に書いたパスは、一覧の指定に従う
 # auto_projects <設定の JSON> <listed の出力>
@@ -163,11 +173,12 @@ auto_projects() {
       [[ ${listed_flag[$real]:-true} == true && $real != *[[:cntrl:]]* ]] || continue
       # パスの中の改行を制御文字に替えて、行の区切りと混ざらないようにする
       if ! wt=$(git -C "$real" worktree list --porcelain -z | tr '\n\0' '\1\n'); then
-        # 動いているものを、git の一時的な失敗で止めない
-        if [[ -n ${known[$real]:-}${listed_name[$real]:-} ]]; then
-          echo "git が失敗したので、何も変えません: $real" >&2
-          return 1
-        fi
+        # 動いているものを、git の失敗で止めない。ほかのリポジトリも巻き込まない
+        echo "git が失敗しました。前回見つけたもののまま続けます: $real" >&2
+        for path in "${order[@]}"; do
+          [[ -z ${listed_name[$path]:-} ]] || continue
+          if [[ $path == "$real" || $(git_dir_of "$path") == "$(realpath "$real/.git")" ]]; then note "$path" ""; fi
+        done
         continue
       fi
       base=${listed_name[$real]:-}
@@ -274,20 +285,19 @@ ident() { echo "$1 $(stat -c '%i %W' "$1")"; }
 
 # 自動で見つけた worktree で Claude を動かしてよいか。worktree は元のリポジトリの信頼を引き継ぐので、確認なしに
 # そのブランチの設定 (hook など) が動く。他の人のブランチを開いただけで動かさないよう、最初は、本体か origin の
-# 既定のブランチに含まれるコミットだけのときに限る。それ以外は allow を待つ。一度決めたら、後のコミットでは止めない
+# 既定のブランチに含まれるコミットだけのときに限る。それ以外は allow を待つ。
+# 一度動かしたら (allowed)、後のコミットでは止めない。git が失敗して確かめられないときは 2 を返す
 may_run() {
-  local name=$1 path=$2 file=$STATE/projects/$1/allowed head main ref
+  local path=$2 head main ref rc=0
   [[ -f $path/.git ]] || return 0 # リポジトリの本体は、Claude Code が信頼を確かめる
-  jq -e --arg p "$path" 'has($p)' "$AUTO" >/dev/null 2>&1 || return 0 # 一覧に自分で書いたもの
-  if [[ $(cat "$file" 2>/dev/null) == "$(ident "$path")" ]]; then return 0; fi
-  head=$(git -C "$path" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) || return 1
-  main=$(git -C "$path" worktree list --porcelain | sed -n '1s/^worktree //p') || return 1
+  [[ -e $AUTO ]] || return 0 # 自動で探していない
+  jq -e --arg p "$path" 'has($p)' "$AUTO" >/dev/null 2>&1 || rc=$?
+  ((rc != 1)) || return 0 # 一覧に自分で書いたもの。読めない (1 以外の) ときは、自動で見つけたものとして確かめる
+  if [[ $(cat "$STATE/projects/$1/allowed" 2>/dev/null) == "$(ident "$path")" ]]; then return 0; fi
+  head=$(git -C "$path" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) || return 2
+  main=$(git -C "$path" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p') || return 2
   for ref in HEAD refs/remotes/origin/HEAD; do
-    if git -C "$main" merge-base --is-ancestor "$head" "$ref" 2>/dev/null; then
-      mkdir -p "${file%/*}"
-      ident "$path" >"$file"
-      return 0
-    fi
+    if git -C "$main" merge-base --is-ancestor "$head" "$ref" 2>/dev/null; then return 0; fi
   done
   return 1
 }
@@ -396,6 +406,12 @@ hub_args() {
 
 project_args() {
   local file=$STATE/projects/$NAME/session id where
+  # ウィンドウを作ってからここまでの間にも、ブランチは変わる。起動の直前にもう一度確かめ、動かすことを記録する
+  if ! may_run "$NAME" "$DIR_PATH"; then
+    log "$NAME: 起動の直前の確認を通らないので、起動しません (ブランチが変わったか、git の失敗)"
+    exit 1 # ウィンドウを閉じる。次の watch が、必要ならチャンネルに知らせる
+  fi
+  ident "$DIR_PATH" >"$STATE/projects/$NAME/allowed"
   if [[ -f .git ]]; then
     where="このディレクトリは作業用の git worktree なので、ファイルの変更はここで直接行う。"
   else
@@ -529,12 +545,15 @@ do_sync() {
 
 # 本人の承認を待っているものを、そのチャンネルに 1 回だけ知らせる (承認は本人が PC で行う)
 notify_waiting() {
-  local name path dir id screen text
+  local name path dir id screen text rc
   while IFS=$'\t' read -r name path; do
     [[ -n $name && -d $path ]] || continue
     dir=$STATE/projects/$name
     [[ $(cat "$dir/notified" 2>/dev/null) != "$(ident "$path")" ]] || continue
-    if ! may_run "$name" "$path"; then
+    rc=0
+    may_run "$name" "$path" || rc=$?
+    ((rc != 2)) || continue # git が失敗している。ブランチの中身の問題ではない
+    if ((rc == 1)); then
       text="この worktree のブランチには、リポジトリの本体に無いコミットがあります。Claude を動かすと、そのブランチの設定 (hook など) も動きます。PC で中身を確かめてから、次を実行してください。"$'\n```\n'"agent-devkit-chat allow $name"$'\n```'
     else
       # 会話の記録があれば承認は済んでいる (会話に同じ文が出ても間違えない)
@@ -655,8 +674,8 @@ case "${1:-status}" in
   run-project)
     set +e
     trap 'true' INT
-    NAME=$2
-    cd "$3" || exit 1
+    NAME=$2 DIR_PATH=$3
+    cd "$DIR_PATH" || exit 1
     export DISCORD_STATE_DIR=$STATE/projects/$NAME/discord
     # シンボリックリンクにすると、プラグインの「自分の状態は送らない」検査を実体のパスですり抜けるので、複製する
     install -m 600 "$TOKEN_FILE" "$DISCORD_STATE_DIR/.env" || exit 1
